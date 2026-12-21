@@ -3,6 +3,11 @@ const { broadcastEvent } = require('../ws/hub');
 const { computeScoreboard } = require('./scoreboard');
 
 const LLM_TIMEOUT_MS = 8000;
+const COMMENTARY_MIN_INTERVAL_MS = Number(process.env.COMMENTARY_MIN_INTERVAL_MS) || 10_000;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
+
+let lastCommentaryLlmAt = 0;
+let llmCooldownUntil = 0;
 
 // Fast local abuse / slur / harassment / threat filter (runs before any LLM call).
 const ABUSE_PATTERNS = [
@@ -35,6 +40,7 @@ function detectProvider(apiKey) {
 async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature = 0.2 } = {}) {
   const apiKey = (process.env.LLM_API_KEY || '').trim();
   if (!apiKey) return null;
+  if (Date.now() < llmCooldownUntil) return null;
 
   const provider = detectProvider(apiKey);
   const signal = AbortSignal.timeout(LLM_TIMEOUT_MS);
@@ -52,7 +58,13 @@ async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature 
         generationConfig: { maxOutputTokens: maxTokens, temperature },
       }),
     });
-    if (!res.ok) throw new Error(`Gemini API HTTP ${res.status}`);
+    if (!res.ok) {
+      if (res.status === 429) {
+        llmCooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+        console.warn(`Gemini rate limit (429): pausing LLM calls for ${RATE_LIMIT_COOLDOWN_MS / 1000}s and using grounded fallbacks.`);
+      }
+      throw new Error(`Gemini API HTTP ${res.status}`);
+    }
     const data = await res.json();
     return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
   }
@@ -87,7 +99,13 @@ async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature 
       ],
     }),
   });
-  if (!res.ok) throw new Error(`${provider} API HTTP ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 429) {
+      llmCooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+      console.warn(`${provider} rate limit (429): pausing LLM calls for ${RATE_LIMIT_COOLDOWN_MS / 1000}s and using grounded fallbacks.`);
+    }
+    throw new Error(`${provider} API HTTP ${res.status}`);
+  }
   const data = await res.json();
   return data?.choices?.[0]?.message?.content?.trim() || null;
 }
@@ -178,6 +196,21 @@ async function generateBallCommentary(ball) {
     return fallback;
   }
 
+  // Respect 429 cooldown and throttle routine deliveries so free-tier RPM
+  // stays available for key balls (4s/6s/wickets), Ask the match, and moderation.
+  const now = Date.now();
+  if (now < llmCooldownUntil) {
+    return fallback;
+  }
+  const isKeyBall = ball.isWicket || ball.runsOffBat === 4 || ball.runsOffBat === 6;
+  if (!isKeyBall && now - lastCommentaryLlmAt < COMMENTARY_MIN_INTERVAL_MS) {
+    return fallback;
+  }
+  if (isKeyBall && now - lastCommentaryLlmAt < 4000) {
+    return fallback;
+  }
+  lastCommentaryLlmAt = now;
+
   const facts = {
     over: `${ball.over - 1}.${ball.ballInOver}`,
     innings: ball.innings,
@@ -202,7 +235,9 @@ async function generateBallCommentary(ball) {
     );
     return line ? line.replace(/\s+/g, ' ').trim() : fallback;
   } catch (err) {
-    console.error('LLM commentary fallback:', err.message);
+    if (!/HTTP 429/.test(err.message)) {
+      console.error('LLM commentary fallback:', err.message);
+    }
     return fallback;
   }
 }
