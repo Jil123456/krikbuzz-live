@@ -2,9 +2,13 @@
 
 A real-time cricket match centre with a live scoreboard, ball-by-ball feed with reconnect replay, over predictions and live leaderboard, moderated fan chat, non-blocking AI commentary, and grounded **"Ask the match"** Q&A.
 
+- **Live URL:** *(add deployed HTTPS URL here once deployed)*
+- **Demo admin login:** *(set `ADMIN_EMAIL` / `ADMIN_PASSWORD` in your host env and run `npm run seed:admin`; never commit real passwords here)*
+
 ## Stack
-- **Backend (`server/`):** Node.js, Express 5, `ws` (native WebSockets), PostgreSQL (`pg`), `bcrypt`, `jsonwebtoken`
-- **Frontend (`client/`):** React 19, Vite 8, mobile-first dark stadium UI with zero extra UI library bloat
+- **Backend (`server/`):** Node.js, Express 5, `helmet`, `ws` (native WebSockets), PostgreSQL (`pg` Pool with `max: 10`), `bcrypt`, `jsonwebtoken`
+- **Frontend (`client/`):** React 19, Vite 8, mobile-first dark stadium UI, PWA manifest & service worker, Web Speech API voice input
+- **Scaling status (G1 — Redis Pub/Sub):** **Design-only** in this submission (single-instance in-memory room hub). See `ARCHITECTURE.md` for the multi-instance Redis Pub/Sub scaling plan.
 
 ## Architecture
 ```text
@@ -37,7 +41,7 @@ npm run db:init
 ```
 This applies `server/src/db/schema.sql` idempotently and seeds the always-live `demo` match (`IND vs AUS · Demo T20`).
 
-### 3. Run backend & frontend
+### 3. Run backend & frontend (development)
 Terminal 1:
 ```powershell
 cd server
@@ -51,13 +55,24 @@ npm run dev
 ```
 Open `http://localhost:5173`. Vite proxies `/api` and `/ws` directly to `http://localhost:4000`.
 
+### 4. Production deployment (single URL, no CORS needed)
+`server/src/index.js` automatically serves `client/dist/` and falls back to `index.html` for non-`/api` and non-`/ws` routes when built:
+```powershell
+npm --prefix client install
+npm --prefix client run build
+npm --prefix server install
+npm --prefix server run db:init
+npm --prefix server start
+```
+The client automatically switches to `wss://` when served over `https://`. *(If deploying `client/` separately on Vercel/Netlify, set `VITE_API_URL`, `VITE_WS_URL` on the client and `CORS_ORIGIN` on the server.)*
+
 ## API & WebSocket contract
 
 | Endpoint | Auth | Purpose |
 | --- | --- | --- |
 | `GET /api/health` | Public | Returns `{ "status": "ok" }` |
-| `POST /api/auth/signup` | Public | `{ email, password, name }` → `201` `{ token, user }` (server assigns `fan` or `admin`) |
-| `POST /api/auth/login` | Public | `{ email, password }` → `200` `{ token, user }` |
+| `POST /api/auth/signup` | Public | `{ email, password, name }` → `201` `{ token, user }` (server assigns `fan` or `admin`; rate-limited `10/min` per IP) |
+| `POST /api/auth/login` | Public | `{ email, password }` → `200` `{ token, user }` (rate-limited `15/min` per IP) |
 | `GET /api/auth/me` | Bearer | Current user profile |
 | `GET /api/matches` | Public | List matches with computed live scoreboards |
 | `GET /api/matches/:id` | Public | Single match and full scoreboard |
@@ -67,9 +82,9 @@ Open `http://localhost:5173`. Vite proxies `/api` and `/ws` directly to `http://
 | `GET /api/matches/:id/predictions/me` | Bearer | Caller's predictions & awarded points |
 | `GET /api/matches/:id/leaderboard` | Public | Ranked fan scores (`10` exact, `3` adjacent, `0` miss) |
 | `GET /api/matches/:id/chat?limit=50` | Public | Recent fan chat history |
-| `POST /api/matches/:id/chat` | Bearer | Rate-limited (`5 / 10s` → `429`), AI-moderated (`422` on abuse), broadcast live |
-| `POST /api/matches/:id/ask` | Public | Grounded Q&A `{ question }` → `{ answer, source }` |
-| `WS /ws?matchId=<id>&since=<seq>` | Public | Live `ball`, `commentary`, `chat`, `leaderboard`, and `snapshot` messages |
+| `POST /api/matches/:id/chat` | Bearer | Rate-limited (`5 / 10s` → `429`), AI-moderated (`422` on abuse, never stored), broadcast live |
+| `POST /api/matches/:id/ask` | Public | Grounded Q&A `{ question }` → `{ answer, source }` (rate-limited `10/min` per IP) |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Live `ball`, `commentary`, `chat`, `leaderboard`, `summary`, and `snapshot` messages |
 
 ## Tests & build
 ```powershell

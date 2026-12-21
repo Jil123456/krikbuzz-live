@@ -1,11 +1,25 @@
 const express = require('express');
 const { query } = require('../db');
 const { askTheMatch } = require('../services/ai');
+const { createRateLimiter } = require('../services/rateLimit');
 
 const router = express.Router({ mergeParams: true });
 
+// Public endpoint protection: max 10 Ask requests per 60s per IP.
+const askRateLimiter = createRateLimiter({ maxRequests: 10, windowMs: 60_000 });
+
 // POST /api/matches/:id/ask { question } -> { answer, source }
 router.post('/ask', async (req, res) => {
+  const clientKey = `ip:${req.ip || req.socket.remoteAddress || 'unknown'}`;
+  const limitStatus = askRateLimiter.check(clientKey);
+  if (!limitStatus.allowed) {
+    res.set('Retry-After', String(Math.ceil(limitStatus.retryAfterMs / 1000)));
+    return res.status(429).json({
+      error: 'Rate limit exceeded: max 10 questions per minute',
+      retryAfterMs: limitStatus.retryAfterMs,
+    });
+  }
+
   const matchId = req.params.id;
   const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
 
@@ -31,3 +45,4 @@ router.post('/ask', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.askRateLimiter = askRateLimiter;

@@ -1,9 +1,11 @@
 const path = require('path');
+const fs = require('fs');
 const http = require('http');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 const authRouter = require('./routes/auth');
 const matchesRouter = require('./routes/matches');
 const predictionsRouter = require('./routes/predictions');
@@ -15,6 +17,12 @@ const { pool } = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
+
+// Respect reverse-proxy headers (X-Forwarded-For) so per-IP rate limits work in production.
+app.set('trust proxy', 1);
+
+// Basic security headers (CSP disabled so Vite assets and ws/wss connections work cleanly).
+app.use(helmet({ contentSecurityPolicy: false }));
 
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')
@@ -38,6 +46,15 @@ app.use('/api/matches', matchesRouter);
 app.use('/api/matches/:id', predictionsRouter);
 app.use('/api/matches/:id', chatRouter);
 app.use('/api/matches/:id', askRouter);
+
+// Serve built React frontend from Express for single-URL deployment (no CORS needed).
+const clientDist = path.resolve(__dirname, '../../client/dist');
+if (fs.existsSync(clientDist)) {
+  app.use(express.static(clientDist));
+  app.get(/^(?!\/api(?:\/|$)|\/ws(?:\/|$)).*/, (req, res) => {
+    res.sendFile(path.join(clientDist, 'index.html'));
+  });
+}
 
 app.use((err, req, res, _next) => {
   if (err && err.type === 'entity.parse.failed') {

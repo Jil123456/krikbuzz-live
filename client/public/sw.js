@@ -1,5 +1,5 @@
-const CACHE_NAME = 'krikbuzz-live-v1';
-const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/favicon.svg'];
+const CACHE_NAME = 'krikbuzz-live-v2';
+const APP_SHELL = ['/manifest.webmanifest', '/favicon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -23,10 +23,10 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  // Never intercept WebSockets or mutating API calls.
-  if (url.pathname.startsWith('/ws')) return;
+  // Never intercept WebSockets, auth, or hashed Vite JS/CSS bundles (avoids stale deploys).
+  if (url.pathname.startsWith('/ws') || url.pathname.startsWith('/assets/')) return;
 
-  // Network-first for API GET requests with cache fallback for offline scorecard.
+  // Network-first for API match reads with cache fallback for offline scorecard.
   if (url.pathname.startsWith('/api/matches')) {
     event.respondWith(
       fetch(request)
@@ -44,19 +44,24 @@ self.addEventListener('fetch', (event) => {
 
   if (url.pathname.startsWith('/api/')) return;
 
-  // Cache-first with background refresh for static app shell assets.
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const networkFetch = fetch(request)
+  // Network-first for HTML navigation so redeploys immediately pick up new hashed bundles.
+  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+    event.respondWith(
+      fetch(request)
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
           }
           return res;
         })
-        .catch(() => cached || caches.match('/index.html'));
-      return cached || networkFetch;
-    })
+        .catch(() => caches.match('/index.html'))
+    );
+    return;
+  }
+
+  // Cache-first for unhashed static icons/manifest.
+  event.respondWith(
+    caches.match(request).then((cached) => cached || fetch(request))
   );
 });

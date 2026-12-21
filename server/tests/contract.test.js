@@ -9,6 +9,8 @@ const { attachWsHub, closeWsHub } = require('../src/ws/hub');
 const { signToken } = require('../src/middleware/auth');
 const { runsToBucket, scorePrediction } = require('../src/services/predictions');
 const { chatRateLimiter } = require('../src/routes/chat');
+const { askRateLimiter } = require('../src/routes/ask');
+const { signupRateLimiter, loginRateLimiter } = require('../src/routes/auth');
 
 function openClient(url) {
   return new Promise((resolve, reject) => {
@@ -41,11 +43,19 @@ test('full API and WebSocket contract against Postgres', async () => {
   const base = `http://127.0.0.1:${port}`;
   const wsBase = `ws://127.0.0.1:${port}/ws`;
   chatRateLimiter.reset();
+  askRateLimiter.reset();
+  signupRateLimiter.reset();
+  loginRateLimiter.reset();
+  // Use deterministic grounded AI inside contract tests so repeated runs never hit LLM 429s.
+  const savedLlmKey = process.env.LLM_API_KEY;
+  delete process.env.LLM_API_KEY;
 
   try {
-    // Health
+    // Health & helmet security headers
     let res = await fetch(`${base}/api/health`);
     assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-powered-by'), null);
     assert.deepEqual(await res.json(), { status: 'ok' });
 
     // Auth signup (attempt role spoofing) & login
@@ -162,6 +172,14 @@ test('full API and WebSocket contract against Postgres', async () => {
     assert.equal(lb[0].totalPoints, scorePrediction('6-10', over1Runs));
     assert.ok(runsToBucket(over1Runs));
 
+    // Prediction after over has started must return 409
+    res = await fetch(`${base}/api/matches/${matchId}/predictions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 1, bucket: '0-5' }),
+    });
+    assert.equal(res.status, 409);
+
     // Chat moderation (422) & rate limit (429)
     res = await fetch(`${base}/api/matches/${matchId}/chat`, {
       method: 'POST',
@@ -169,6 +187,11 @@ test('full API and WebSocket contract against Postgres', async () => {
       body: JSON.stringify({ text: 'shut up idiot' }),
     });
     assert.equal(res.status, 422);
+
+    // Abusive message must NOT be stored in chat history
+    res = await fetch(`${base}/api/matches/${matchId}/chat`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).messages.length, 0);
 
     for (let i = 0; i < 4; i++) {
       res = await fetch(`${base}/api/matches/${matchId}/chat`, {
@@ -201,7 +224,40 @@ test('full API and WebSocket contract against Postgres', async () => {
     });
     assert.equal(res.status, 200);
     assert.equal((await res.json()).source, 'refusal');
+
+    // Rate limit on public /ask (10/min -> 11th returns 429)
+    for (let i = 0; i < 8; i++) {
+      res = await fetch(`${base}/api/matches/${matchId}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'What is the score?' }),
+      });
+      assert.equal(res.status, 200);
+    }
+    res = await fetch(`${base}/api/matches/${matchId}/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'One more?' }),
+    });
+    assert.equal(res.status, 429);
+
+    // Rate limit on /auth/login (15/min -> 16th returns 429; 1 login already ran above)
+    for (let i = 0; i < 14; i++) {
+      res = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'missing@example.com', password: 'wrongpassword' }),
+      });
+      assert.equal(res.status, 401);
+    }
+    res = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'missing@example.com', password: 'wrongpassword' }),
+    });
+    assert.equal(res.status, 429);
   } finally {
+    if (savedLlmKey !== undefined) process.env.LLM_API_KEY = savedLlmKey;
     for (const c of clients) c.ws.close();
     closeWsHub();
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

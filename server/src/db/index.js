@@ -18,6 +18,9 @@ function shouldUseSsl(url) {
 const pool = new Pool({
   connectionString: connectionString || undefined,
   ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : false,
+  max: Number(process.env.PG_POOL_MAX) || 10,
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 10_000,
 });
 
 function query(text, params) {

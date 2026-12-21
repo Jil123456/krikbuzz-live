@@ -2,11 +2,30 @@ const express = require('express');
 const bcrypt = require('bcrypt');
 const { query } = require('../db');
 const { signToken, requireAuth } = require('../middleware/auth');
+const { createRateLimiter } = require('../services/rateLimit');
 
 const router = express.Router();
 
 const BCRYPT_ROUNDS = 10;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Brute-force / abuse protection for auth endpoints
+const signupRateLimiter = createRateLimiter({ maxRequests: 10, windowMs: 60_000 });
+const loginRateLimiter = createRateLimiter({ maxRequests: 15, windowMs: 60_000 });
+
+function checkAuthRateLimit(limiter, req, res, label) {
+  const key = `ip:${req.ip || req.socket.remoteAddress || 'unknown'}`;
+  const status = limiter.check(key);
+  if (!status.allowed) {
+    res.set('Retry-After', String(Math.ceil(status.retryAfterMs / 1000)));
+    res.status(429).json({
+      error: `Too many ${label} attempts. Please try again shortly.`,
+      retryAfterMs: status.retryAfterMs,
+    });
+    return false;
+  }
+  return true;
+}
 
 function normalizeEmail(email) {
   return typeof email === 'string' ? email.trim().toLowerCase() : '';
@@ -19,6 +38,7 @@ function resolveRole(normalizedEmail) {
 
 // POST /api/auth/signup { email, password, name }
 router.post('/signup', async (req, res) => {
+  if (!checkAuthRateLimit(signupRateLimiter, req, res, 'signup')) return;
   const email = normalizeEmail(req.body?.email);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -57,6 +77,7 @@ router.post('/signup', async (req, res) => {
 
 // POST /api/auth/login { email, password }
 router.post('/login', async (req, res) => {
+  if (!checkAuthRateLimit(loginRateLimiter, req, res, 'login')) return;
   const email = normalizeEmail(req.body?.email);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -110,3 +131,5 @@ router.get('/me', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.signupRateLimiter = signupRateLimiter;
+module.exports.loginRateLimiter = loginRateLimiter;
