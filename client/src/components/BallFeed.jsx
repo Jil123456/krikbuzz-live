@@ -156,7 +156,14 @@ export function BallFeed({ balls, scoreboard }) {
                   </div>
                   <span className="over-bar-num">
                     {ov.over}
-                    {ov.wickets > 0 && <span className="wkt-dot" aria-label={`${ov.wickets} wicket`} />}
+                    {ov.wickets > 0 && (
+                      <>
+                        <span className="wkt-dot" aria-hidden="true" />
+                        <span className="sr-only">
+                          {' '}({ov.wickets} wicket{ov.wickets === 1 ? '' : 's'})
+                        </span>
+                      </>
+                    )}
                   </span>
                 </div>
               )

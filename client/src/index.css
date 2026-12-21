@@ -7,8 +7,8 @@
   --border-strong: rgba(148, 179, 209, 0.28);
 
   --text: #f1f5f9;
-  --text-muted: #94a9be;
-  --text-soft: #6f869d;
+  --text-muted: #a6bbd0;
+  --text-soft: #95aec6;
 
   --emerald: #10b981;
   --emerald-soft: rgba(16, 185, 129, 0.16);
@@ -274,6 +274,7 @@ button:disabled {
 
 /* Scoreboard */
 .scoreboard-card {
+  min-height: 222px;
   background:
     linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(14, 28, 41, 0.96) 55%),
     var(--bg-elevated);
@@ -889,14 +890,14 @@ button:disabled {
 .skeleton {
   height: 64px;
   border-radius: var(--radius-md);
-  background: linear-gradient(90deg, var(--bg-card) 25%, var(--bg-card-hover) 50%, var(--bg-card) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.2s ease-in-out infinite;
+  background: var(--bg-card-hover);
+  opacity: 0.6;
+  animation: skeleton-pulse 1.3s ease-in-out infinite;
 }
 
-@keyframes shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
 }
 
 /* Modal */

@@ -21,7 +21,7 @@ export function Scoreboard({
   if (!match || !scoreboard) {
     return (
       <section className="scoreboard-card" aria-label="Loading scoreboard">
-        <div className="skeleton" style={{ height: 96 }} />
+        <div className="skeleton" style={{ height: 186 }} />
       </section>
     )
   }

@@ -255,7 +255,8 @@ export default function App() {
         </div>
 
         {loading ? (
-          <div className="card" aria-busy="true" aria-label="Loading match centre">
+          <div className="card" style={{ minHeight: 360 }} aria-busy="true" aria-label="Loading match centre">
+            <div className="skeleton" style={{ marginBottom: 10 }} />
             <div className="skeleton" style={{ marginBottom: 10 }} />
             <div className="skeleton" style={{ marginBottom: 10 }} />
             <div className="skeleton" />
