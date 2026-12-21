@@ -1,6 +1,7 @@
 const { pool } = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
 const { scoreOverPredictions, getLeaderboard } = require('./predictions');
+const { generateAndPersistCommentary } = require('./ai');
 const { broadcastBall, broadcastEvent } = require('../ws/hub');
 
 const TEAM_LINEUPS = {
@@ -300,6 +301,9 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       };
 
       broadcastBall(matchId, ballMessage);
+
+      // M6a: Generate one-line AI commentary asynchronously (never blocks live feed).
+      generateAndPersistCommentary(matchId, ballMessage);
 
       if (scoringSummary && scoringSummary.scoredCount > 0) {
         getLeaderboard(matchId)

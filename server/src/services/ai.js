@@ -1,0 +1,545 @@
+const { query } = require('../db');
+const { broadcastEvent } = require('../ws/hub');
+const { computeScoreboard } = require('./scoreboard');
+
+const LLM_TIMEOUT_MS = 5000;
+
+// Fast local abuse / slur / harassment / threat filter (runs before any LLM call).
+const ABUSE_PATTERNS = [
+  /\b(idiot|moron|stupid|loser|scumbag|trash|dumbass|bastard|asshole|bitch|bullshit|fuck(?:ing|er|ed)?|shit(?:ty)?|dick|cunt|slut|whore|retard(?:ed)?)\b/i,
+  /\b(kill\s+(?:yourself|you|him|her|them)|go\s+die|kys|i\s+will\s+hurt\s+you)\b/i,
+  /\b(hate\s+all|subhuman|terrorist)\b/i,
+  /\b(madarchod|behenchod|bhosdike|chutiya|gaandu|harami|randi|bc\b|mc\b)\b/i,
+];
+
+// Questions that cannot be answered from stored ball-by-ball match data.
+const UNANSWERABLE_PATTERNS = [
+  /\b(weather|rain|temperature|humidity|forecast|wind|pitch\s+report|dew)\b/i,
+  /\b(toss|won\s+the\s+toss|elected\s+to)\b/i,
+  /\b(crowd|attendance|spectators|stadium|venue|city|capacity|ticket)\b/i,
+  /\b(umpire|referee|commentator|coach|captain|owner|sponsor|broadcast|channel)\b/i,
+  /\b(age|birthday|wife|net\s+worth|salary|career|test\s+average|odi|ipl|world\s+cup\s+history|injury)\b/i,
+  /\b(who\s+will\s+win|predict|prediction\s+for\s+match|win\s+probability|chances\s+of\s+winning|going\s+to\s+win|next\s+ball)\b/i,
+  /\b(recipe|president|prime\s+minister|movie|capital\s+of|stock\s+price|bitcoin)\b/i,
+];
+
+function detectProvider(apiKey) {
+  const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  if (apiKey.startsWith('AIza')) return 'gemini';
+  if (apiKey.startsWith('gsk_')) return 'groq';
+  if (apiKey.startsWith('sk-or-')) return 'openrouter';
+  return 'openai';
+}
+
+async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature = 0.2 } = {}) {
+  const apiKey = (process.env.LLM_API_KEY || '').trim();
+  if (!apiKey) return null;
+
+  const provider = detectProvider(apiKey);
+  const signal = AbortSignal.timeout(LLM_TIMEOUT_MS);
+
+  if (provider === 'gemini') {
+    const model = process.env.LLM_MODEL || 'gemini-2.0-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: maxTokens, temperature },
+      }),
+    });
+    if (!res.ok) throw new Error(`Gemini API HTTP ${res.status}`);
+    const data = await res.json();
+    return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+  }
+
+  let baseUrl = process.env.LLM_BASE_URL;
+  let model = process.env.LLM_MODEL;
+  if (provider === 'groq') {
+    baseUrl = baseUrl || 'https://api.groq.com/openai/v1';
+    model = model || 'llama-3.1-8b-instant';
+  } else if (provider === 'openrouter') {
+    baseUrl = baseUrl || 'https://openrouter.ai/api/v1';
+    model = model || 'meta-llama/llama-3.1-8b-instruct:free';
+  } else {
+    baseUrl = baseUrl || 'https://api.openai.com/v1';
+    model = model || 'gpt-4o-mini';
+  }
+
+  const res = await fetch(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    signal,
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      temperature,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`${provider} API HTTP ${res.status}`);
+  const data = await res.json();
+  return data?.choices?.[0]?.message?.content?.trim() || null;
+}
+
+// ---------------------------------------------------------------------------
+// M5: Chat moderation
+// ---------------------------------------------------------------------------
+
+async function moderateMessage(text) {
+  const cleaned = typeof text === 'string' ? text.trim() : '';
+  if (!cleaned) {
+    return { flagged: true, reason: 'Empty message', source: 'local' };
+  }
+
+  for (const re of ABUSE_PATTERNS) {
+    if (re.test(cleaned)) {
+      return {
+        flagged: true,
+        reason: 'Message contains abusive or harassing language',
+        source: 'local',
+      };
+    }
+  }
+
+  // Optional LLM pass for nuanced toxicity when LLM_API_KEY is configured.
+  if ((process.env.LLM_API_KEY || '').trim()) {
+    try {
+      const reply = await callLlm(
+        'You are a strict cricket fan chat moderator. Return ONLY valid JSON: {"flagged": true|false, "reason": "short reason"}. Flag insults, abuse, slurs, harassment, threats, hate speech, or spam.',
+        cleaned,
+        { maxTokens: 60, temperature: 0 }
+      );
+      if (reply) {
+        const jsonMatch = reply.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          if (parsed.flagged === true) {
+            return {
+              flagged: true,
+              reason: String(parsed.reason || 'Flagged by AI moderator'),
+              source: 'llm',
+            };
+          }
+        }
+      }
+    } catch (err) {
+      console.error('LLM moderation fallback to local result:', err.message);
+    }
+  }
+
+  return { flagged: false, reason: null, source: 'local' };
+}
+
+// ---------------------------------------------------------------------------
+// M6a: Non-blocking one-line AI ball commentary
+// ---------------------------------------------------------------------------
+
+function buildFallbackCommentary(ball) {
+  const label = `${ball.over - 1}.${ball.ballInOver}`;
+  const sb = ball.scoreboard;
+  const scoreTag = sb ? ` (${sb.battingTeam} ${sb.runs}/${sb.wickets})` : '';
+
+  if (ball.isWicket) {
+    const how = ball.wicketType ? ` (${ball.wicketType})` : '';
+    return `WICKET at ${label}! ${ball.bowler} dismisses ${ball.dismissedBatter || ball.batter}${how}.${scoreTag}`;
+  }
+  if (ball.extraType === 'wide') {
+    return `Wide from ${ball.bowler} to ${ball.batter}, ${ball.totalRuns} extra run(s) added.${scoreTag}`;
+  }
+  if (ball.extraType === 'noball') {
+    return `No-ball by ${ball.bowler}! ${ball.batter} picks up ${ball.runsOffBat} off the bat plus 1 extra.${scoreTag}`;
+  }
+  if (ball.runsOffBat === 6) {
+    return `SIX! ${ball.batter} launches ${ball.bowler} over the ropes at ${label}.${scoreTag}`;
+  }
+  if (ball.runsOffBat === 4) {
+    return `FOUR! ${ball.batter} punches ${ball.bowler} to the boundary at ${label}.${scoreTag}`;
+  }
+  if (ball.runsOffBat === 0 && ball.extras === 0) {
+    return `Dot ball at ${label}: ${ball.bowler} keeps ${ball.batter} quiet.${scoreTag}`;
+  }
+  return `${ball.batter} takes ${ball.totalRuns} run${ball.totalRuns === 1 ? '' : 's'} off ${ball.bowler} at ${label}.${scoreTag}`;
+}
+
+async function generateBallCommentary(ball) {
+  const fallback = buildFallbackCommentary(ball);
+  if (!(process.env.LLM_API_KEY || '').trim()) {
+    return fallback;
+  }
+
+  const facts = {
+    over: `${ball.over - 1}.${ball.ballInOver}`,
+    innings: ball.innings,
+    batter: ball.batter,
+    bowler: ball.bowler,
+    runsOffBat: ball.runsOffBat,
+    extras: ball.extras,
+    extraType: ball.extraType,
+    totalRuns: ball.totalRuns,
+    isWicket: ball.isWicket,
+    wicketType: ball.wicketType,
+    score: ball.scoreboard
+      ? `${ball.scoreboard.battingTeam} ${ball.scoreboard.runs}/${ball.scoreboard.wickets} (${ball.scoreboard.overs})`
+      : null,
+  };
+
+  try {
+    const line = await callLlm(
+      'You are a concise cricket commentator. Write exactly ONE exciting sentence describing ONLY the delivery in the JSON data. Never invent player stats, records, venue details, or events not in the data.',
+      JSON.stringify(facts),
+      { maxTokens: 60, temperature: 0.4 }
+    );
+    return line ? line.replace(/\s+/g, ' ').trim() : fallback;
+  } catch (err) {
+    console.error('LLM commentary fallback:', err.message);
+    return fallback;
+  }
+}
+
+/**
+ * Fire-and-forget commentary generator. Never blocks live ball fan-out.
+ */
+function generateAndPersistCommentary(matchId, ballMessage) {
+  setImmediate(async () => {
+    try {
+      const commentary = await generateBallCommentary(ballMessage);
+      await query(
+        'UPDATE balls SET commentary = $3 WHERE match_id = $1 AND seq = $2',
+        [matchId, ballMessage.seq, commentary]
+      );
+      broadcastEvent(matchId, {
+        type: 'commentary',
+        matchId,
+        seq: ballMessage.seq,
+        commentary,
+      });
+    } catch (err) {
+      console.error('Async commentary error:', err.message);
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// M6b: Grounded "Ask the match" with numeric guardrail
+// ---------------------------------------------------------------------------
+
+function buildMatchFacts(match, rawBalls) {
+  const scoreboard = computeScoreboard(rawBalls, match);
+  const cycleStartSeq = Number(match.cycle_start_seq ?? match.cycleStartSeq ?? 0);
+  const cycleBalls = rawBalls
+    .filter((b) => Number(b.seq) > cycleStartSeq)
+    .sort((a, b) => Number(a.seq) - Number(b.seq));
+
+  const overTotals = new Map();
+  let wides = 0;
+  let noBalls = 0;
+  let byes = 0;
+  let legByes = 0;
+
+  for (const b of cycleBalls) {
+    const key = `inn${b.innings}_over${b.over_num}`;
+    if (!overTotals.has(key)) {
+      overTotals.set(key, { innings: Number(b.innings), over: Number(b.over_num), runs: 0, wickets: 0, balls: 0 });
+    }
+    const ov = overTotals.get(key);
+    ov.runs += Number(b.total_runs);
+    if (b.is_wicket) ov.wickets += 1;
+    ov.balls += 1;
+
+    if (b.extra_type === 'wide') wides += Number(b.extras);
+    if (b.extra_type === 'noball') noBalls += Number(b.extras);
+    if (b.extra_type === 'bye') byes += Number(b.extras);
+    if (b.extra_type === 'legbye') legByes += Number(b.extras);
+  }
+
+  const battersSorted = [...scoreboard.batters].sort(
+    (a, b) => b.runs - a.runs || a.balls - b.balls || a.name.localeCompare(b.name)
+  );
+  const bowlersSorted = [...scoreboard.bowlers].sort(
+    (a, b) => b.wickets - a.wickets || a.runs - b.runs || a.name.localeCompare(b.name)
+  );
+  const mostSixes = [...scoreboard.batters].sort((a, b) => b.sixes - a.sixes || b.runs - a.runs)[0] || null;
+  const mostFours = [...scoreboard.batters].sort((a, b) => b.fours - a.fours || b.runs - a.runs)[0] || null;
+
+  return {
+    matchId: match.id,
+    title: match.title,
+    status: match.status,
+    totalBallsRecorded: cycleBalls.length,
+    currentInnings: scoreboard.innings,
+    battingTeam: scoreboard.battingTeam,
+    bowlingTeam: scoreboard.bowlingTeam,
+    runs: scoreboard.runs,
+    wickets: scoreboard.wickets,
+    overs: scoreboard.overs,
+    oversLimit: scoreboard.oversLimit,
+    runRate: scoreboard.runRate,
+    extras: scoreboard.extras,
+    extrasBreakdown: { wides, noBalls, byes, legByes },
+    target: scoreboard.target,
+    fours: scoreboard.innings === 1 ? scoreboard.innings1.fours : scoreboard.innings2.fours,
+    sixes: scoreboard.innings === 1 ? scoreboard.innings1.sixes : scoreboard.innings2.sixes,
+    topScorer: battersSorted[0] || null,
+    topWicketTaker: bowlersSorted[0] && bowlersSorted[0].wickets > 0 ? bowlersSorted[0] : null,
+    mostSixes: mostSixes && mostSixes.sixes > 0 ? mostSixes : null,
+    mostFours: mostFours && mostFours.fours > 0 ? mostFours : null,
+    batters: battersSorted,
+    bowlers: bowlersSorted,
+    oversSummary: Array.from(overTotals.values()),
+    innings1: scoreboard.innings1,
+    innings2: scoreboard.innings2,
+    lastBall: scoreboard.lastBall
+      ? {
+          seq: scoreboard.lastBall.seq,
+          innings: scoreboard.lastBall.innings,
+          over: scoreboard.lastBall.over,
+          ballInOver: scoreboard.lastBall.ballInOver,
+          batter: scoreboard.lastBall.batter,
+          bowler: scoreboard.lastBall.bowler,
+          totalRuns: scoreboard.lastBall.totalRuns,
+          runsOffBat: scoreboard.lastBall.runsOffBat,
+          extras: scoreboard.lastBall.extras,
+          extraType: scoreboard.lastBall.extraType,
+          isWicket: scoreboard.lastBall.isWicket,
+          wicketType: scoreboard.lastBall.wicketType,
+        }
+      : null,
+  };
+}
+
+function collectAllowedNumbers(obj, set = new Set()) {
+  if (typeof obj === 'number' && Number.isFinite(obj)) {
+    set.add(String(obj));
+    if (!Number.isInteger(obj)) {
+      set.add(obj.toFixed(1));
+      set.add(obj.toFixed(2));
+    }
+    return set;
+  }
+  if (typeof obj === 'string') {
+    const matches = obj.match(/\d+(?:\.\d+)?/g);
+    if (matches) {
+      for (const m of matches) set.add(m);
+    }
+    return set;
+  }
+  if (Array.isArray(obj)) {
+    for (const item of obj) collectAllowedNumbers(item, set);
+    return set;
+  }
+  if (obj && typeof obj === 'object') {
+    for (const v of Object.values(obj)) collectAllowedNumbers(v, set);
+  }
+  return set;
+}
+
+/**
+ * Verifies every standalone numeric token in an LLM answer exists in the stored match facts.
+ * Stops hallucinated/invented stats before they reach the user.
+ */
+function hasOnlyGroundedNumbers(answerText, facts) {
+  const allowed = collectAllowedNumbers(facts);
+  // Allow common structural words like "1", "2" (innings) or "4"/"6" (boundary labels) only when present in text context;
+  // safer: check every number token against allowed + {'1','2','4','6','0'}.
+  const tokens = answerText.match(/\d+(?:\.\d+)?/g) || [];
+  for (const token of tokens) {
+    if (allowed.has(token)) continue;
+    return false;
+  }
+  return true;
+}
+
+function answerDeterministically(question, facts) {
+  const q = question.trim().toLowerCase();
+
+  for (const re of UNANSWERABLE_PATTERNS) {
+    if (re.test(q)) {
+      return {
+        answer: "I can't answer that because the stored match data doesn't include that information.",
+        source: 'refusal',
+      };
+    }
+  }
+
+  if (facts.totalBallsRecorded === 0) {
+    return {
+      answer: `No balls have been recorded yet for ${facts.title}, so there are no match stats to report yet.`,
+      source: 'deterministic',
+    };
+  }
+
+  // Specific player lookup (surname or full name)
+  for (const b of facts.batters) {
+    const full = b.name.toLowerCase();
+    const parts = full.split(/\s+/).filter((p) => p.length > 2);
+    if (q.includes(full) || parts.some((p) => new RegExp(`\\b${p}\\b`).test(q))) {
+      const status = b.out ? 'out' : 'not out';
+      return {
+        answer: `${b.name} has scored ${b.runs} run${b.runs === 1 ? '' : 's'} off ${b.balls} ball${b.balls === 1 ? '' : 's'} (${b.fours} four${b.fours === 1 ? '' : 's'}, ${b.sixes} six${b.sixes === 1 ? '' : 'es'}, ${status}) in innings ${facts.currentInnings}.`,
+        source: 'deterministic',
+      };
+    }
+  }
+  for (const w of facts.bowlers) {
+    const full = w.name.toLowerCase();
+    const parts = full.split(/\s+/).filter((p) => p.length > 2);
+    if (q.includes(full) || parts.some((p) => new RegExp(`\\b${p}\\b`).test(q))) {
+      return {
+        answer: `${w.name} has bowled ${w.overs} overs, conceding ${w.runs} run${w.runs === 1 ? '' : 's'} and taking ${w.wickets} wicket${w.wickets === 1 ? '' : 's'} in innings ${facts.currentInnings}.`,
+        source: 'deterministic',
+      };
+    }
+  }
+
+  // Top scorer / highest run getter
+  if (/\b(top\s+scorer|highest\s+scorer|most\s+runs|leading\s+scorer|who\s+scored\s+the\s+most)\b/.test(q)) {
+    const top = facts.topScorer;
+    if (!top) return { answer: 'No batting data is recorded yet.', source: 'deterministic' };
+    return {
+      answer: `${top.name} is the top scorer with ${top.runs} run${top.runs === 1 ? '' : 's'} off ${top.balls} ball${top.balls === 1 ? '' : 's'} (${top.fours} fours, ${top.sixes} sixes).`,
+      source: 'deterministic',
+    };
+  }
+
+  // Most sixes / most fours
+  if (/\b(most\s+sixes|most\s+6s)\b/.test(q)) {
+    if (!facts.mostSixes) return { answer: 'No sixes have been hit in the current innings yet.', source: 'deterministic' };
+    return {
+      answer: `${facts.mostSixes.name} has hit the most sixes in the current innings (${facts.mostSixes.sixes}).`,
+      source: 'deterministic',
+    };
+  }
+  if (/\b(most\s+fours|most\s+4s)\b/.test(q)) {
+    if (!facts.mostFours) return { answer: 'No fours have been hit in the current innings yet.', source: 'deterministic' };
+    return {
+      answer: `${facts.mostFours.name} has hit the most fours in the current innings (${facts.mostFours.fours}).`,
+      source: 'deterministic',
+    };
+  }
+
+  // Top wicket taker / best bowler
+  if (/\b(top\s+wicket|most\s+wickets|leading\s+bowler|best\s+bowler|who\s+took\s+the\s+most)\b/.test(q)) {
+    if (!facts.topWicketTaker) {
+      return { answer: 'No bowler has taken a wicket in the current innings yet.', source: 'deterministic' };
+    }
+    const tw = facts.topWicketTaker;
+    return {
+      answer: `${tw.name} leads the wickets in the current innings with ${tw.wickets} wicket${tw.wickets === 1 ? '' : 's'} for ${tw.runs} run${tw.runs === 1 ? '' : 's'} in ${tw.overs} overs.`,
+      source: 'deterministic',
+    };
+  }
+
+  // Last ball
+  if (/\b(last\s+ball|latest\s+ball|last\s+delivery|previous\s+ball)\b/.test(q) && facts.lastBall) {
+    const lb = facts.lastBall;
+    const outcome = lb.isWicket
+      ? `a wicket (${lb.wicketType || 'out'})`
+      : `${lb.totalRuns} run${lb.totalRuns === 1 ? '' : 's'}${lb.extraType ? ` (${lb.extraType})` : ''}`;
+    return {
+      answer: `The last ball (seq ${lb.seq}) was bowled by ${lb.bowler} to ${lb.batter} and resulted in ${outcome}.`,
+      source: 'deterministic',
+    };
+  }
+
+  // Extras / boundaries
+  if (/\b(extra|extras|wide|wides|no[\s-]?ball|bye|leg[\s-]?bye)\b/.test(q)) {
+    const eb = facts.extrasBreakdown;
+    return {
+      answer: `Extras so far total ${facts.extras} in the current innings (wides: ${eb.wides}, no-balls: ${eb.noBalls}, byes: ${eb.byes}, leg-byes: ${eb.legByes} across the match cycle).`,
+      source: 'deterministic',
+    };
+  }
+  if (/\b(boundaries|sixes|fours|4s|6s)\b/.test(q)) {
+    return {
+      answer: `In innings ${facts.currentInnings}, ${facts.battingTeam} has hit ${facts.fours} four${facts.fours === 1 ? '' : 's'} and ${facts.sixes} six${facts.sixes === 1 ? '' : 'es'}.`,
+      source: 'deterministic',
+    };
+  }
+
+  // Over-specific lookup ("over 2", "2nd over")
+  const overMatch = q.match(/\bover\s+(\d+)\b/);
+  if (overMatch) {
+    const num = Number(overMatch[1]);
+    const ov = facts.oversSummary.find((o) => o.innings === facts.currentInnings && o.over === num);
+    if (!ov) {
+      return {
+        answer: `There is no stored ball data for over ${num} of innings ${facts.currentInnings} yet.`,
+        source: 'refusal',
+      };
+    }
+    return {
+      answer: `In innings ${ov.innings}, over ${ov.over} produced ${ov.runs} run${ov.runs === 1 ? '' : 's'} and ${ov.wickets} wicket${ov.wickets === 1 ? '' : 's'} (${ov.balls} deliveries).`,
+      source: 'deterministic',
+    };
+  }
+
+  // Score / run rate / overs / target / summary
+  if (/\b(score|runs|wickets?|overs?|run\s*rate|rrr|target|status|innings|summary|how\s+many)\b/.test(q)) {
+    const targetBit = facts.target !== null ? ` Target is ${facts.target}.` : '';
+    return {
+      answer: `${facts.battingTeam} are ${facts.runs}/${facts.wickets} in ${facts.overs} overs (run rate ${facts.runRate}) in innings ${facts.currentInnings}.${targetBit}`,
+      source: 'deterministic',
+    };
+  }
+
+  // Anything else outside what our stored data clearly supports -> safe refusal
+  return {
+    answer: "I can't answer that from the stored match data. Try asking about the score, run rate, overs, top scorer, top wicket-taker, boundaries, extras, last ball, or a player's stats.",
+    source: 'refusal',
+  };
+}
+
+async function askTheMatch(question, match, rawBalls) {
+  const facts = buildMatchFacts(match, rawBalls);
+  const q = question.trim();
+
+  // Always refuse obviously out-of-scope questions before calling any LLM.
+  for (const re of UNANSWERABLE_PATTERNS) {
+    if (re.test(q)) {
+      return {
+        answer: "I can't answer that because the stored match data doesn't include that information.",
+        source: 'refusal',
+      };
+    }
+  }
+
+  if ((process.env.LLM_API_KEY || '').trim() && facts.totalBallsRecorded > 0) {
+    try {
+      const llmAnswer = await callLlm(
+        'You are Krikbuzz Live match assistant. Answer concisely in 1-2 sentences using ONLY the MATCH_DATA JSON provided. Every number you write MUST appear in MATCH_DATA. Never invent, guess, or estimate stats. If MATCH_DATA cannot answer the question, state clearly that the stored match data does not contain that information.',
+        `MATCH_DATA:\n${JSON.stringify(facts)}\n\nQUESTION: ${q}`,
+        { maxTokens: 120, temperature: 0 }
+      );
+      if (llmAnswer && hasOnlyGroundedNumbers(llmAnswer, facts)) {
+        return { answer: llmAnswer, source: 'llm' };
+      }
+      if (llmAnswer) {
+        console.warn('Ask-the-match guardrail rejected ungrounded LLM numbers; falling back to deterministic answer.');
+      }
+    } catch (err) {
+      console.error('LLM ask fallback:', err.message);
+    }
+  }
+
+  return answerDeterministically(q, facts);
+}
+
+module.exports = {
+  moderateMessage,
+  generateBallCommentary,
+  generateAndPersistCommentary,
+  buildMatchFacts,
+  hasOnlyGroundedNumbers,
+  askTheMatch,
+};
