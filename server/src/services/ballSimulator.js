@@ -1,7 +1,7 @@
 const { pool } = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
 const { scoreOverPredictions, getLeaderboard } = require('./predictions');
-const { generateAndPersistCommentary } = require('./ai');
+const { generateAndPersistCommentary, broadcastInningsSummary } = require('./ai');
 const { broadcastBall, broadcastEvent } = require('../ws/hub');
 
 const TEAM_LINEUPS = {
@@ -304,6 +304,11 @@ async function recordNextBall(matchId, { loop = false } = {}) {
 
       // M6a: Generate one-line AI commentary asynchronously (never blocks live feed).
       generateAndPersistCommentary(matchId, ballMessage);
+
+      // G2: Broadcast 3-highlight AI innings summary asynchronously when an innings ends.
+      if (inningsEnded) {
+        broadcastInningsSummary(updatedMatch, currentInnings, allCycleBallsAfter);
+      }
 
       if (scoringSummary && scoringSummary.scoredCount > 0) {
         getLeaderboard(matchId)

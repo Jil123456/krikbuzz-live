@@ -535,6 +535,126 @@ async function askTheMatch(question, match, rawBalls) {
   return answerDeterministically(q, facts);
 }
 
+// ---------------------------------------------------------------------------
+// G2: AI innings summary with 3 highlights when an innings ends
+// ---------------------------------------------------------------------------
+
+function buildFallbackInningsHighlights(inningsSummary, topBatter, topBowler, bestOver) {
+  const highlights = [
+    `${inningsSummary.team} finished on ${inningsSummary.runs}/${inningsSummary.wickets} in ${inningsSummary.overs} overs (RR ${inningsSummary.runRate}) with ${inningsSummary.fours} four${inningsSummary.fours === 1 ? '' : 's'} and ${inningsSummary.sixes} six${inningsSummary.sixes === 1 ? '' : 'es'}.`,
+  ];
+
+  if (topBatter) {
+    highlights.push(
+      `Top scorer: ${topBatter.name} made ${topBatter.runs} off ${topBatter.balls} ball${topBatter.balls === 1 ? '' : 's'} (${topBatter.fours}x4, ${topBatter.sixes}x6).`
+    );
+  } else {
+    highlights.push(`Extras contributed ${inningsSummary.extras} run${inningsSummary.extras === 1 ? '' : 's'} to the innings total.`);
+  }
+
+  if (topBowler && topBowler.wickets > 0) {
+    highlights.push(
+      `Best bowling: ${topBowler.name} took ${topBowler.wickets} for ${topBowler.runs} in ${topBowler.overs} overs.`
+    );
+  } else if (bestOver) {
+    highlights.push(
+      `Biggest over: over ${bestOver.over} yielded ${bestOver.runs} run${bestOver.runs === 1 ? '' : 's'} (${bestOver.wickets} wicket${bestOver.wickets === 1 ? '' : 's'}).`
+    );
+  } else {
+    highlights.push(`Extras added ${inningsSummary.extras} run${inningsSummary.extras === 1 ? '' : 's'} to the total.`);
+  }
+
+  return highlights.slice(0, 3);
+}
+
+async function generateInningsSummary(match, inningsNum, allCycleBalls) {
+  const innBalls = allCycleBalls.filter((b) => Number(b.innings) === Number(inningsNum));
+  const tempMatch = { ...match, current_innings: Number(inningsNum), currentInnings: Number(inningsNum) };
+  const sb = computeScoreboard(allCycleBalls, tempMatch);
+  const inn = Number(inningsNum) === 1 ? sb.innings1 : sb.innings2;
+
+  const topBatter = [...sb.batters].sort((a, b) => b.runs - a.runs || a.balls - b.balls)[0] || null;
+  const topBowler = [...sb.bowlers].sort((a, b) => b.wickets - a.wickets || a.runs - b.runs)[0] || null;
+
+  const overMap = new Map();
+  for (const b of innBalls) {
+    const o = Number(b.over_num);
+    if (!overMap.has(o)) overMap.set(o, { over: o, runs: 0, wickets: 0 });
+    const entry = overMap.get(o);
+    entry.runs += Number(b.total_runs);
+    if (b.is_wicket) entry.wickets += 1;
+  }
+  const bestOver = Array.from(overMap.values()).sort((a, b) => b.runs - a.runs || a.over - b.over)[0] || null;
+
+  const fallbackHighlights = buildFallbackInningsHighlights(inn, topBatter, topBowler, bestOver);
+  const facts = {
+    innings: Number(inningsNum),
+    team: inn.team,
+    runs: inn.runs,
+    wickets: inn.wickets,
+    overs: inn.overs,
+    runRate: inn.runRate,
+    extras: inn.extras,
+    fours: inn.fours,
+    sixes: inn.sixes,
+    topBatter,
+    topBowler,
+    bestOver,
+  };
+
+  let highlights = fallbackHighlights;
+  let source = 'deterministic';
+
+  if ((process.env.LLM_API_KEY || '').trim() && innBalls.length > 0) {
+    try {
+      const reply = await callLlm(
+        'You are a concise cricket analyst. Return ONLY a JSON array of exactly 3 short highlight strings using ONLY the INNINGS_DATA JSON. Every number must come verbatim from INNINGS_DATA.',
+        JSON.stringify(facts),
+        { maxTokens: 180, temperature: 0.3 }
+      );
+      if (reply) {
+        const matchArr = reply.match(/\[[\s\S]*\]/);
+        if (matchArr) {
+          const parsed = JSON.parse(matchArr[0]);
+          if (
+            Array.isArray(parsed) &&
+            parsed.length === 3 &&
+            parsed.every((h) => typeof h === 'string' && h.trim().length > 0 && hasOnlyGroundedNumbers(h, facts))
+          ) {
+            highlights = parsed.map((h) => h.trim());
+            source = 'llm';
+          }
+        }
+      }
+    } catch (err) {
+      console.error('LLM innings summary fallback:', err.message);
+    }
+  }
+
+  return {
+    type: 'summary',
+    matchId: match.id,
+    innings: Number(inningsNum),
+    team: inn.team,
+    runs: inn.runs,
+    wickets: inn.wickets,
+    overs: inn.overs,
+    highlights,
+    source,
+  };
+}
+
+function broadcastInningsSummary(match, inningsNum, allCycleBalls) {
+  setImmediate(async () => {
+    try {
+      const summary = await generateInningsSummary(match, inningsNum, allCycleBalls);
+      broadcastEvent(match.id, summary);
+    } catch (err) {
+      console.error('Innings summary broadcast error:', err.message);
+    }
+  });
+}
+
 module.exports = {
   moderateMessage,
   generateBallCommentary,
@@ -542,4 +662,6 @@ module.exports = {
   buildMatchFacts,
   hasOnlyGroundedNumbers,
   askTheMatch,
+  generateInningsSummary,
+  broadcastInningsSummary,
 };

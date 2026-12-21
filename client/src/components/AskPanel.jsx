@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { api } from '../api'
 
 const SUGGESTIONS = [
@@ -15,11 +15,19 @@ const SOURCE_LABELS = {
   refusal: 'Refused — not in match data',
 }
 
+function getSpeechRecognition() {
+  if (typeof window === 'undefined') return null
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null
+}
+
 export function AskPanel({ matchId }) {
   const [question, setQuestion] = useState('')
   const [history, setHistory] = useState([])
   const [loading, setLoading] = useState(false)
+  const [listening, setListening] = useState(false)
   const [error, setError] = useState(null)
+  const recognitionRef = useRef(null)
+  const voiceSupported = Boolean(getSpeechRecognition())
 
   const submitQuestion = async (rawQ) => {
     const q = rawQ.trim()
@@ -44,6 +52,39 @@ export function AskPanel({ matchId }) {
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleVoiceToggle = () => {
+    const SpeechRec = getSpeechRecognition()
+    if (!SpeechRec) return
+
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop()
+      setListening(false)
+      return
+    }
+
+    setError(null)
+    const recognition = new SpeechRec()
+    recognition.lang = 'en-IN'
+    recognition.interimResults = false
+    recognition.maxAlternatives = 1
+
+    recognition.onstart = () => setListening(true)
+    recognition.onend = () => setListening(false)
+    recognition.onerror = () => {
+      setListening(false)
+      setError('Could not capture voice input. Please try typing or check mic permissions.')
+    }
+    recognition.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript || ''
+      if (transcript.trim()) {
+        submitQuestion(transcript)
+      }
+    }
+
+    recognitionRef.current = recognition
+    recognition.start()
   }
 
   return (
@@ -125,6 +166,19 @@ export function AskPanel({ matchId }) {
           maxLength={300}
           disabled={loading}
         />
+        {voiceSupported && (
+          <button
+            type="button"
+            className={`btn ${listening ? 'btn-primary' : ''}`}
+            onClick={handleVoiceToggle}
+            disabled={loading}
+            aria-label={listening ? 'Stop voice input' : 'Ask using voice'}
+            aria-pressed={listening}
+            title={listening ? 'Listening… click to stop' : 'Ask by voice'}
+          >
+            {listening ? 'Listening…' : '🎤 Voice'}
+          </button>
+        )}
         <button type="submit" className="btn btn-primary" disabled={loading || !question.trim()}>
           {loading ? 'Asking…' : 'Ask'}
         </button>

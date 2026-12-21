@@ -4,7 +4,12 @@ const assert = require('node:assert/strict');
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
 const { runsToBucket, scorePrediction } = require('../src/services/predictions');
 const { createRateLimiter } = require('../src/services/rateLimit');
-const { moderateMessage, hasOnlyGroundedNumbers, buildMatchFacts } = require('../src/services/ai');
+const {
+  moderateMessage,
+  hasOnlyGroundedNumbers,
+  buildMatchFacts,
+  generateInningsSummary,
+} = require('../src/services/ai');
 
 test('scoreboard counts legal balls only for overs and run rate', () => {
   const match = { team_a: 'IND', team_b: 'AUS', overs_limit: 20, current_innings: 1, cycle_start_seq: 1 };
@@ -117,4 +122,27 @@ test('AI grounding guardrail rejects numbers missing from stored match facts', (
   const facts = buildMatchFacts(match, balls);
   assert.equal(hasOnlyGroundedNumbers('R. Sharma has scored 4 runs off 1 ball.', facts), true);
   assert.equal(hasOnlyGroundedNumbers('R. Sharma has scored 73 runs off 29 balls.', facts), false);
+});
+
+test('G2 innings summary returns 3 grounded highlights', async () => {
+  const prevKey = process.env.LLM_API_KEY;
+  delete process.env.LLM_API_KEY;
+  try {
+    const match = { id: 'demo', title: 'IND vs AUS', team_a: 'IND', team_b: 'AUS', status: 'live', overs_limit: 2, current_innings: 2, cycle_start_seq: 0 };
+    const balls = [
+      { seq: 1, match_id: 'demo', innings: 1, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc' },
+      { seq: 2, match_id: 'demo', innings: 1, over_num: 1, ball_in_over: 2, is_legal: true, runs_off_bat: 0, extras: 0, extra_type: null, total_runs: 0, is_wicket: true, wicket_type: 'bowled', dismissed_batter: 'R. Sharma', batter: 'R. Sharma', bowler: 'M. Starc' },
+    ];
+    const summary = await generateInningsSummary(match, 1, balls);
+    assert.equal(summary.type, 'summary');
+    assert.equal(summary.innings, 1);
+    assert.equal(summary.runs, 6);
+    assert.equal(summary.wickets, 1);
+    assert.equal(summary.highlights.length, 3);
+    assert.ok(summary.highlights[0].includes('6/1'));
+    assert.ok(summary.highlights[1].includes('R. Sharma'));
+    assert.ok(summary.highlights[2].includes('M. Starc'));
+  } finally {
+    if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+  }
 });

@@ -4,9 +4,27 @@ import { api, buildWsUrl } from '../api'
 const MAX_BALLS_KEPT = 240
 const MAX_CHAT_KEPT = 100
 
+function readCachedSnapshot(matchId) {
+  try {
+    const raw = window.localStorage.getItem(`krikbuzz_cache_${matchId}`)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+function writeCachedSnapshot(matchId, payload) {
+  try {
+    window.localStorage.setItem(`krikbuzz_cache_${matchId}`, JSON.stringify(payload))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 /**
  * Manages REST hydration + WebSocket realtime stream with automatic
- * exponential-backoff reconnect and lossless `?since=<lastSeq>` replay.
+ * exponential-backoff reconnect, lossless `?since=<lastSeq>` replay,
+ * and offline cached scorecard fallback.
  */
 export function useMatchSocket(matchId) {
   const [match, setMatch] = useState(null)
@@ -14,6 +32,8 @@ export function useMatchSocket(matchId) {
   const [balls, setBalls] = useState([])
   const [chatMessages, setChatMessages] = useState([])
   const [leaderboard, setLeaderboard] = useState([])
+  const [inningsSummary, setInningsSummary] = useState(null)
+  const [usingCache, setUsingCache] = useState(false)
   const [connectionState, setConnectionState] = useState('connecting') // 'connecting' | 'live' | 'reconnecting' | 'offline'
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -98,6 +118,11 @@ export function useMatchSocket(matchId) {
 
         if (msg.type === 'leaderboard' && Array.isArray(msg.leaderboard)) {
           setLeaderboard(msg.leaderboard)
+          return
+        }
+
+        if (msg.type === 'summary' && Array.isArray(msg.highlights)) {
+          setInningsSummary(msg)
         }
       })
 
@@ -127,17 +152,34 @@ export function useMatchSocket(matchId) {
 
         setMatch(matchData.match)
         setScoreboard(matchData.scoreboard)
+        setUsingCache(false)
         const hydratedBalls = Array.isArray(ballsData.balls) ? ballsData.balls : []
         const latestSeq = hydratedBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
         lastSeqRef.current = Math.max(lastSeqRef.current, latestSeq, Number(matchData.scoreboard?.lastSeq || 0))
-        setBalls(hydratedBalls.slice(-MAX_BALLS_KEPT))
+        const trimmedBalls = hydratedBalls.slice(-MAX_BALLS_KEPT)
+        setBalls(trimmedBalls)
+        writeCachedSnapshot(matchId, {
+          match: matchData.match,
+          scoreboard: matchData.scoreboard,
+          balls: trimmedBalls.slice(-20),
+          savedAt: new Date().toISOString(),
+        })
         setChatMessages(Array.isArray(chatData.messages) ? chatData.messages : [])
         setLeaderboard(Array.isArray(lbData.leaderboard) ? lbData.leaderboard : [])
         setLoading(false)
         connectWs()
       } catch (err) {
         if (cancelledRef.current) return
-        setError(err.message || 'Failed to load match data')
+        const cached = readCachedSnapshot(matchId)
+        if (cached && cached.match && cached.scoreboard) {
+          setMatch(cached.match)
+          setScoreboard(cached.scoreboard)
+          setBalls(Array.isArray(cached.balls) ? cached.balls : [])
+          setUsingCache(true)
+          setError(null)
+        } else {
+          setError(err.message || 'Failed to load match data')
+        }
         setLoading(false)
         setConnectionState('offline')
       }
@@ -165,6 +207,8 @@ export function useMatchSocket(matchId) {
     chatMessages,
     leaderboard,
     setLeaderboard,
+    inningsSummary,
+    usingCache,
     connectionState,
     loading,
     error,

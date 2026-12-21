@@ -32,6 +32,8 @@ export default function App() {
     balls,
     chatMessages,
     leaderboard,
+    inningsSummary,
+    usingCache,
     connectionState,
     loading,
     error,
@@ -154,6 +156,12 @@ export default function App() {
           </div>
         )}
 
+        {usingCache && (
+          <div className="alert warn" role="status">
+            Offline — showing your last cached scorecard. Live updates will resume automatically when back online.
+          </div>
+        )}
+
         {simError && (
           <div className="alert error" role="alert">
             {simError}
@@ -169,6 +177,27 @@ export default function App() {
           onSimulate={handleSimulate}
           simulating={simulating}
         />
+
+        {inningsSummary && Array.isArray(inningsSummary.highlights) && (
+          <section className="card" aria-label="Innings summary">
+            <div className="panel-heading" style={{ marginBottom: 8 }}>
+              <div>
+                <h2>
+                  Innings {inningsSummary.innings} Summary — {inningsSummary.team} {inningsSummary.runs}/{inningsSummary.wickets} ({inningsSummary.overs} ov)
+                </h2>
+                <p className="panel-sub">3 grounded highlights</p>
+              </div>
+              <span className={`source-tag ${inningsSummary.source === 'llm' ? 'llm' : 'deterministic'}`}>
+                {inningsSummary.source === 'llm' ? 'AI · Grounded' : 'Verified summary'}
+              </span>
+            </div>
+            <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.55, fontSize: '0.88rem' }}>
+              {inningsSummary.highlights.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         <div className="tabs-bar" role="tablist" aria-label="Match centre sections">
           {TABS.map((tab, idx) => (
