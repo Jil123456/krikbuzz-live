@@ -1,4 +1,4 @@
-import { getBallChipInfo } from '../utils/ballChip'
+import { formatBallOverLabel, getBallChipInfo } from '../utils/ballChip'
 
 export function BallFeed({ balls, scoreboard }) {
   const reversed = [...balls].reverse()
@@ -23,7 +23,8 @@ export function BallFeed({ balls, scoreboard }) {
         <ol className="feed-list" aria-label="Ball by ball feed">
           {reversed.slice(0, 30).map((ball) => {
             const info = getBallChipInfo(ball)
-            const overLabel = `${ball.over - 1}.${ball.ballInOver}`
+            const overLabel = formatBallOverLabel(ball)
+            const isEndOfOver = ball.isLegal && ball.ballInOver === 6
             return (
               <li key={ball.seq} className="feed-item">
                 <span className={`ball-chip ${info.cls}`} aria-label={info.desc}>
@@ -33,6 +34,9 @@ export function BallFeed({ balls, scoreboard }) {
                   <div className="feed-meta">
                     <span className="feed-over">
                       Inn {ball.innings} · {overLabel}
+                      {isEndOfOver && (
+                        <span style={{ color: 'var(--emerald)', fontWeight: 600 }}> (End of Over {ball.over})</span>
+                      )}
                     </span>
                     <span className="feed-matchup">
                       {ball.bowler} to {ball.batter}

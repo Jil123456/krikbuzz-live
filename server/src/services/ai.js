@@ -163,8 +163,16 @@ async function moderateMessage(text) {
 // M6a: Non-blocking one-line AI ball commentary
 // ---------------------------------------------------------------------------
 
+function formatBallOverLabel(ball) {
+  const num = Math.min(6, Math.max(1, Number(ball.ballInOver) || 1));
+  const base = `${Number(ball.over) - 1}.${num}`;
+  if (ball.extraType === 'wide') return `${base} wd`;
+  if (ball.extraType === 'noball') return `${base} nb`;
+  return base;
+}
+
 function buildFallbackCommentary(ball) {
-  const label = `${ball.over - 1}.${ball.ballInOver}`;
+  const label = formatBallOverLabel(ball);
   const sb = ball.scoreboard;
   const scoreTag = sb ? ` (${sb.battingTeam} ${sb.runs}/${sb.wickets})` : '';
 

@@ -1,3 +1,11 @@
+export function formatBallOverLabel(ball) {
+  const num = Math.min(6, Math.max(1, Number(ball.ballInOver) || 1))
+  const base = `${Number(ball.over) - 1}.${num}`
+  if (ball.extraType === 'wide') return `${base} wd`
+  if (ball.extraType === 'noball') return `${base} nb`
+  return base
+}
+
 export function getBallChipInfo(ball) {
   if (ball.isWicket) return { label: 'W', cls: 'wicket', desc: 'Wicket' }
   if (ball.extraType === 'wide') return { label: `${ball.totalRuns}wd`, cls: 'extra', desc: 'Wide' }

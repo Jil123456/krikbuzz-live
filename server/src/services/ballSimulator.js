@@ -194,8 +194,12 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       const inningsBalls = cycleBalls.filter((b) => Number(b.innings) === currentInnings);
       const legalBallsBefore = inningsBalls.filter((b) => b.is_legal).length;
       const overNum = Math.floor(legalBallsBefore / 6) + 1;
-      const ballsThisOver = inningsBalls.filter((b) => Number(b.over_num) === overNum).length;
-      const ballInOver = ballsThisOver + 1;
+      const legalInOverBefore = inningsBalls.filter(
+        (b) => Number(b.over_num) === overNum && b.is_legal
+      ).length;
+      // Cricket notation: ball_in_over counts legal deliveries only (strictly 1..6).
+      // Wides/no-balls keep the upcoming legal ball slot so overs never show .7 or .8.
+      const ballInOver = Math.min(6, legalInOverBefore + 1);
 
       const { batter, bowler } = getCurrentParticipants(battingTeam, bowlingTeam, inningsBalls);
       const outcome = pickRandomOutcome();

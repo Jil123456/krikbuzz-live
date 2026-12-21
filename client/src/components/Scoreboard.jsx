@@ -1,4 +1,4 @@
-import { getBallChipInfo } from '../utils/ballChip'
+import { formatBallOverLabel, getBallChipInfo } from '../utils/ballChip'
 
 const CONNECTION_LABELS = {
   live: 'Live',
@@ -101,12 +101,13 @@ export function Scoreboard({
           ) : (
             recentBalls.map((ball) => {
               const info = getBallChipInfo(ball)
+              const overLabel = formatBallOverLabel(ball)
               return (
                 <span
                   key={ball.seq}
                   className={`ball-chip ${info.cls}`}
-                  title={`Over ${ball.over - 1}.${ball.ballInOver} — ${info.desc}`}
-                  aria-label={`Over ${ball.over - 1}.${ball.ballInOver}: ${info.desc}`}
+                  title={`Over ${overLabel} — ${info.desc}`}
+                  aria-label={`Over ${overLabel}: ${info.desc}`}
                 >
                   {info.label}
                 </span>
