@@ -43,6 +43,9 @@ app.use((err, req, res, _next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'Invalid JSON body' });
   }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body too large' });
+  }
   console.error('Unhandled error:', err.message);
   return res.status(500).json({ error: 'Internal server error' });
 });
