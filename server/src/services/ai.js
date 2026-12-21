@@ -2,7 +2,7 @@ const { query } = require('../db');
 const { broadcastEvent } = require('../ws/hub');
 const { computeScoreboard } = require('./scoreboard');
 
-const LLM_TIMEOUT_MS = 5000;
+const LLM_TIMEOUT_MS = 8000;
 
 // Fast local abuse / slur / harassment / threat filter (runs before any LLM call).
 const ABUSE_PATTERNS = [
@@ -26,7 +26,7 @@ const UNANSWERABLE_PATTERNS = [
 function detectProvider(apiKey) {
   const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
   if (explicit) return explicit;
-  if (apiKey.startsWith('AIza')) return 'gemini';
+  if (apiKey.startsWith('AIza') || apiKey.startsWith('AQ.')) return 'gemini';
   if (apiKey.startsWith('gsk_')) return 'groq';
   if (apiKey.startsWith('sk-or-')) return 'openrouter';
   return 'openai';
@@ -40,7 +40,7 @@ async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature 
   const signal = AbortSignal.timeout(LLM_TIMEOUT_MS);
 
   if (provider === 'gemini') {
-    const model = process.env.LLM_MODEL || 'gemini-2.0-flash';
+    const model = process.env.LLM_MODEL || 'gemini-flash-lite-latest';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const res = await fetch(url, {
       method: 'POST',
