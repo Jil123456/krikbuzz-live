@@ -9,6 +9,7 @@ const {
   moderateMessage,
   hasOnlyGroundedNumbers,
   buildMatchFacts,
+  askTheMatch,
   generateInningsSummary,
 } = require('../src/services/ai');
 
@@ -189,6 +190,33 @@ test('G2 innings summary returns 3 grounded highlights', async () => {
     assert.ok(summary.highlights[0].includes('6/1'));
     assert.ok(summary.highlights[1].includes('R. Sharma'));
     assert.ok(summary.highlights[2].includes('M. Starc'));
+  } finally {
+    if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+  }
+});
+
+test('Ask the match handles "who win the match" accurately for live and completed matches', async () => {
+  const prevKey = process.env.LLM_API_KEY;
+  delete process.env.LLM_API_KEY;
+  try {
+    const balls = [
+      { seq: 1, match_id: 'demo', innings: 1, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc' },
+      { seq: 2, match_id: 'demo', innings: 2, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 4, extras: 0, extra_type: null, total_runs: 4, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'T. Head', bowler: 'J. Bumrah' },
+    ];
+    const liveMatch = { id: 'demo', title: 'IND vs AUS', team_a: 'IND', team_b: 'AUS', status: 'live', overs_limit: 2, current_innings: 2, cycle_start_seq: 0 };
+    const liveAns = await askTheMatch('who win the match', liveMatch, balls);
+    assert.equal(liveAns.source, 'refusal');
+    assert.match(liveAns.answer, /no one has won yet/i);
+    assert.match(liveAns.answer, /needing 3 runs from 11 balls/i);
+
+    const chaseAns = await askTheMatch('how many runs needed?', liveMatch, balls);
+    assert.equal(chaseAns.source, 'deterministic');
+    assert.match(chaseAns.answer, /3 runs from 11 balls/i);
+
+    const doneMatch = { ...liveMatch, status: 'completed' };
+    const doneAns = await askTheMatch('who won the match?', doneMatch, balls);
+    assert.equal(doneAns.source, 'deterministic');
+    assert.match(doneAns.answer, /IND won by 2 runs/i);
   } finally {
     if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
   }

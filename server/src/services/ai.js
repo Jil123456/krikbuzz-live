@@ -24,9 +24,11 @@ const UNANSWERABLE_PATTERNS = [
   /\b(crowd|attendance|spectators|stadium|venue|city|capacity|ticket)\b/i,
   /\b(umpire|referee|commentator|coach|captain|owner|sponsor|broadcast|channel)\b/i,
   /\b(age|birthday|wife|net\s+worth|salary|career|test\s+average|odi|ipl|world\s+cup\s+history|injury)\b/i,
-  /\b(who\s+will\s+win|predict|prediction\s+for\s+match|win\s+probability|chances\s+of\s+winning|going\s+to\s+win|next\s+ball)\b/i,
+  /\b(predict|prediction\s+for\s+match|win\s+probability|chances\s+of\s+winning|going\s+to\s+win|next\s+ball|final\s+score)\b/i,
   /\b(recipe|president|prime\s+minister|movie|capital\s+of|stock\s+price|bitcoin)\b/i,
 ];
+
+const WINNER_QUESTION_RE = /\b(who\s+(?:will\s+|is\s+going\s+to\s+|won|win|wins|is\s+winning|has\s+won)|winner|match\s+result|who\s+beat)\b/i;
 
 function detectProvider(apiKey) {
   const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
@@ -315,10 +317,26 @@ function buildMatchFacts(match, rawBalls) {
   const mostSixes = [...scoreboard.batters].sort((a, b) => b.sixes - a.sixes || b.runs - a.runs)[0] || null;
   const mostFours = [...scoreboard.batters].sort((a, b) => b.fours - a.fours || b.runs - a.runs)[0] || null;
 
+  let matchResult = null;
+  if (match.status === 'completed' && scoreboard.innings1 && scoreboard.innings2) {
+    const r1 = scoreboard.innings1.runs;
+    const r2 = scoreboard.innings2.runs;
+    if (r2 > r1) {
+      const wicketsLeft = Math.max(0, 10 - scoreboard.innings2.wickets);
+      matchResult = `${scoreboard.innings2.team} won by ${wicketsLeft} wicket${wicketsLeft === 1 ? '' : 's'}.`;
+    } else if (r1 > r2) {
+      const runMargin = r1 - r2;
+      matchResult = `${scoreboard.innings1.team} won by ${runMargin} run${runMargin === 1 ? '' : 's'}.`;
+    } else {
+      matchResult = 'The match ended in a tie.';
+    }
+  }
+
   return {
     matchId: match.id,
     title: match.title,
     status: match.status,
+    matchResult,
     totalBallsRecorded: cycleBalls.length,
     currentInnings: scoreboard.innings,
     battingTeam: scoreboard.battingTeam,
@@ -331,6 +349,9 @@ function buildMatchFacts(match, rawBalls) {
     extras: scoreboard.extras,
     extrasBreakdown: { wides, noBalls, byes, legByes },
     target: scoreboard.target,
+    runsNeeded: scoreboard.runsNeeded,
+    ballsRemaining: scoreboard.ballsRemaining,
+    requiredRunRate: scoreboard.requiredRunRate,
     fours: scoreboard.innings === 1 ? scoreboard.innings1.fours : scoreboard.innings2.fours,
     sixes: scoreboard.innings === 1 ? scoreboard.innings1.sixes : scoreboard.innings2.sixes,
     topScorer: battersSorted[0] || null,
@@ -418,6 +439,40 @@ function answerDeterministically(question, facts) {
   if (facts.totalBallsRecorded === 0) {
     return {
       answer: `No balls have been recorded yet for ${facts.title}, so there are no match stats to report yet.`,
+      source: 'deterministic',
+    };
+  }
+
+  // Winner / result questions (handles "who win the match", "who won", "who will win", etc.)
+  if (WINNER_QUESTION_RE.test(q)) {
+    if (facts.status === 'completed' && facts.matchResult) {
+      return {
+        answer: facts.matchResult,
+        source: 'deterministic',
+      };
+    }
+    if (facts.currentInnings === 2 && facts.target !== null && facts.runsNeeded !== null) {
+      return {
+        answer: `No one has won yet — the match is still live, and I can't predict the winner. Right now ${facts.battingTeam} are ${facts.runs}/${facts.wickets} (${facts.overs} ov), needing ${facts.runsNeeded} run${facts.runsNeeded === 1 ? '' : 's'} from ${facts.ballsRemaining} ball${facts.ballsRemaining === 1 ? '' : 's'} to beat ${facts.bowlingTeam} (target ${facts.target}, RRR ${facts.requiredRunRate}).`,
+        source: 'refusal',
+      };
+    }
+    return {
+      answer: `No one has won yet — the match is still live in innings ${facts.currentInnings}, and I can't predict the winner. ${facts.battingTeam} are currently ${facts.runs}/${facts.wickets} in ${facts.overs} overs (RR ${facts.runRate}).`,
+      source: 'refusal',
+    };
+  }
+
+  // Chase / runs needed / required run rate
+  if (/\b(runs?\s+needed|how\s+many\s+.*need|balls?\s+(?:left|remaining)|required\s+run\s*rate|\brrr\b)\b/.test(q)) {
+    if (facts.currentInnings === 2 && facts.target !== null) {
+      return {
+        answer: `${facts.battingTeam} need ${facts.runsNeeded} run${facts.runsNeeded === 1 ? '' : 's'} from ${facts.ballsRemaining} ball${facts.ballsRemaining === 1 ? '' : 's'} to reach the target of ${facts.target} (required run rate: ${facts.requiredRunRate}).`,
+        source: 'deterministic',
+      };
+    }
+    return {
+      answer: `The match is still in innings 1, so no target or required run rate has been set yet.`,
       source: 'deterministic',
     };
   }
@@ -557,10 +612,16 @@ async function askTheMatch(question, match, rawBalls) {
     }
   }
 
+  // Handle winner/result questions directly so live matches never get ambiguous answers
+  // or pretend to predict a winner.
+  if (WINNER_QUESTION_RE.test(q)) {
+    return answerDeterministically(q, facts);
+  }
+
   if ((process.env.LLM_API_KEY || '').trim() && facts.totalBallsRecorded > 0) {
     try {
       const llmAnswer = await callLlm(
-        'You are Krikbuzz Live match assistant. Answer concisely in 1-2 sentences using ONLY the MATCH_DATA JSON provided. Every number you write MUST appear in MATCH_DATA. Never invent, guess, or estimate stats. If MATCH_DATA cannot answer the question, state clearly that the stored match data does not contain that information.',
+        'You are Krikbuzz Live match assistant. Directly answer the user\'s exact question first in 1-2 sentences using ONLY the MATCH_DATA JSON provided. Every number you write MUST appear in MATCH_DATA. Never invent, guess, or predict stats or match winners. If MATCH_DATA cannot answer the question, state clearly that the stored match data does not contain that information.',
         `MATCH_DATA:\n${JSON.stringify(facts)}\n\nQUESTION: ${q}`,
         { maxTokens: 120, temperature: 0 }
       );
