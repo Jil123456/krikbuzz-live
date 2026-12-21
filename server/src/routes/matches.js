@@ -3,6 +3,7 @@ const { query } = require('../db');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { formatBall, formatMatch, computeScoreboard } = require('../services/scoreboard');
 const { recordNextBall } = require('../services/ballSimulator');
+const { getCachedMatchSnapshot, setCachedMatchSnapshot } = require('../services/snapshotCache');
 
 const router = express.Router();
 
@@ -27,8 +28,13 @@ router.get('/', async (req, res) => {
   return res.json({ matches });
 });
 
-// GET /api/matches/:id — single match with full scoreboard
+// GET /api/matches/:id — single match with full scoreboard + latest 30 balls
 router.get('/:id', async (req, res) => {
+  const cached = getCachedMatchSnapshot(req.params.id);
+  if (cached) {
+    return res.json(cached);
+  }
+
   const matchRes = await query('SELECT * FROM matches WHERE id = $1', [req.params.id]);
   const row = matchRes.rows[0];
   if (!row) {
@@ -42,13 +48,15 @@ router.get('/:id', async (req, res) => {
     [row.id, Number(row.cycle_start_seq || 0)]
   );
 
-  return res.json({
+  const payload = {
     match: formatMatch(row),
     scoreboard: computeScoreboard(ballsRes.rows, row),
     // Return only the latest 30 deliveries for fast initial page render.
     // Full replay remains available at GET /api/matches/:id/balls?since=<seq>.
     recentBalls: ballsRes.rows.slice(-30).map(formatBall),
-  });
+  };
+  setCachedMatchSnapshot(row.id, payload);
+  return res.json(payload);
 });
 
 // GET /api/matches/:id/balls?since=<seq> — every ball after seq, in order

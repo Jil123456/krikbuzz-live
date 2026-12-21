@@ -1,6 +1,7 @@
 const { query } = require('../db');
 const { broadcastEvent } = require('../ws/hub');
 const { computeScoreboard } = require('./scoreboard');
+const { invalidateMatchSnapshot } = require('./snapshotCache');
 
 const LLM_TIMEOUT_MS = 8000;
 const COMMENTARY_MIN_INTERVAL_MS = Number(process.env.COMMENTARY_MIN_INTERVAL_MS) || 10_000;
@@ -263,6 +264,7 @@ function generateAndPersistCommentary(matchId, ballMessage) {
         'UPDATE balls SET commentary = $3 WHERE match_id = $1 AND seq = $2',
         [matchId, ballMessage.seq, commentary]
       );
+      invalidateMatchSnapshot(matchId);
       broadcastEvent(matchId, {
         type: 'commentary',
         matchId,

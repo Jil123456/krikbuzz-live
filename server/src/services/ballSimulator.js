@@ -3,6 +3,7 @@ const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
 const { scoreOverPredictions, getLeaderboard } = require('./predictions');
 const { generateAndPersistCommentary, broadcastInningsSummary } = require('./ai');
 const { broadcastBall, broadcastEvent } = require('../ws/hub');
+const { setCachedMatchSnapshot } = require('./snapshotCache');
 
 const TEAM_LINEUPS = {
   IND: {
@@ -339,10 +340,18 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       await client.query('COMMIT');
 
       const scoreboard = computeScoreboard(allCycleBallsAfter, updatedMatch);
+      const formattedMatch = formatMatch(updatedMatch);
       const ballMessage = {
         ...formatBall(newBallRow),
         scoreboard,
       };
+
+      // Warm the in-memory snapshot cache immediately after commit so new page loads are <5ms.
+      setCachedMatchSnapshot(matchId, {
+        match: formattedMatch,
+        scoreboard,
+        recentBalls: allCycleBallsAfter.slice(-30).map(formatBall),
+      });
 
       broadcastBall(matchId, ballMessage);
 
@@ -374,7 +383,7 @@ async function recordNextBall(matchId, { loop = false } = {}) {
 
       return {
         ball: ballMessage,
-        match: formatMatch(updatedMatch),
+        match: formattedMatch,
         scoreboard,
       };
     } catch (err) {
