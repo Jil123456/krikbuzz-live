@@ -6,6 +6,8 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState(null)
 
@@ -23,6 +25,18 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
   const handleSubmit = async (e) => {
     e.preventDefault()
     setError(null)
+
+    if (mode === 'signup') {
+      if (password.length < 8) {
+        setError('Password must be at least 8 characters')
+        return
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match')
+        return
+      }
+    }
+
     setSubmitting(true)
     try {
       const data =
@@ -33,6 +47,7 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
       setName('')
       setEmail('')
       setPassword('')
+      setConfirmPassword('')
       onClose()
     } catch (err) {
       setError(err.message || 'Authentication failed')
@@ -73,7 +88,7 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
         <form onSubmit={handleSubmit}>
           {mode === 'signup' && (
             <div className="field">
-              <label htmlFor="auth-name">Name</label>
+              <label htmlFor="auth-name">Full name</label>
               <input
                 id="auth-name"
                 type="text"
@@ -84,7 +99,7 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
                 minLength={1}
                 maxLength={100}
                 autoComplete="name"
-                placeholder="e.g. Aarav"
+                placeholder="e.g. Aarav Patel"
               />
             </div>
           )}
@@ -105,18 +120,45 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
 
           <div className="field">
             <label htmlFor="auth-password">Password</label>
-            <input
-              id="auth-password"
-              type="password"
-              className="text-input"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              minLength={mode === 'signup' ? 6 : 1}
-              autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-              placeholder={mode === 'signup' ? 'At least 6 characters' : 'Your password'}
-            />
+            <div className="password-wrap">
+              <input
+                id="auth-password"
+                type={showPassword ? 'text' : 'password'}
+                className="text-input"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                minLength={mode === 'signup' ? 8 : 1}
+                autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                placeholder={mode === 'signup' ? 'At least 8 characters' : 'Your password'}
+              />
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm pw-toggle"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? 'Hide' : 'Show'}
+              </button>
+            </div>
           </div>
+
+          {mode === 'signup' && (
+            <div className="field">
+              <label htmlFor="auth-confirm-password">Confirm password</label>
+              <input
+                id="auth-confirm-password"
+                type={showPassword ? 'text' : 'password'}
+                className="text-input"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+                minLength={8}
+                autoComplete="new-password"
+                placeholder="Re-enter password"
+              />
+            </div>
+          )}
 
           <button type="submit" className="btn btn-primary" style={{ width: '100%' }} disabled={submitting}>
             {submitting ? 'Please wait…' : mode === 'signup' ? 'Sign up' : 'Log in'}
@@ -131,6 +173,7 @@ export function AuthModal({ open, initialMode = 'login', onClose, onAuth }) {
             onClick={() => {
               setMode(mode === 'signup' ? 'login' : 'signup')
               setError(null)
+              setConfirmPassword('')
             }}
           >
             {mode === 'signup' ? 'Log in' : 'Sign up'}

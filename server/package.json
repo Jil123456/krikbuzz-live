@@ -7,6 +7,7 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "db:init": "node src/db/init.js",
+    "seed:admin": "node src/db/seedAdmin.js",
     "test": "node --test tests/unit.test.js",
     "test:contract": "node --test tests/contract.test.js"
   },

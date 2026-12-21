@@ -87,12 +87,18 @@ function getLineup(teamName) {
 
 function pickRandomOutcome() {
   const roll = Math.random();
-  if (roll < 0.05) {
+  if (roll < 0.03) {
     return { isLegal: false, runsOffBat: 0, extras: 1, extraType: 'wide', isWicket: false, wicketType: null };
   }
-  if (roll < 0.08) {
+  if (roll < 0.05) {
     const runs = Math.random() < 0.35 ? 4 : Math.random() < 0.5 ? 1 : 0;
     return { isLegal: false, runsOffBat: runs, extras: 1, extraType: 'noball', isWicket: false, wicketType: null };
+  }
+  if (roll < 0.07) {
+    return { isLegal: true, runsOffBat: 0, extras: Math.random() < 0.5 ? 1 : 2, extraType: 'legbye', isWicket: false, wicketType: null };
+  }
+  if (roll < 0.08) {
+    return { isLegal: true, runsOffBat: 0, extras: 1, extraType: 'bye', isWicket: false, wicketType: null };
   }
   if (roll < 0.13) {
     const wicketType = WICKET_TYPES[Math.floor(Math.random() * WICKET_TYPES.length)];
@@ -101,11 +107,14 @@ function pickRandomOutcome() {
   if (roll < 0.38) {
     return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: false, wicketType: null };
   }
-  if (roll < 0.68) {
+  if (roll < 0.65) {
     return { isLegal: true, runsOffBat: 1, extras: 0, extraType: null, isWicket: false, wicketType: null };
   }
-  if (roll < 0.80) {
+  if (roll < 0.77) {
     return { isLegal: true, runsOffBat: 2, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  }
+  if (roll < 0.80) {
+    return { isLegal: true, runsOffBat: 3, extras: 0, extraType: null, isWicket: false, wicketType: null };
   }
   if (roll < 0.92) {
     return { isLegal: true, runsOffBat: 4, extras: 0, extraType: null, isWicket: false, wicketType: null };
@@ -113,20 +122,51 @@ function pickRandomOutcome() {
   return { isLegal: true, runsOffBat: 6, extras: 0, extraType: null, isWicket: false, wicketType: null };
 }
 
+/**
+ * Replays current innings deliveries using cricket strike-rotation rules:
+ * - Odd batter runs (or odd bye/legbye runs) rotate strike.
+ * - Wickets bring in the next batter from the lineup.
+ * - Strike rotates at the end of every completed over (6th legal ball).
+ */
 function getCurrentParticipants(battingTeam, bowlingTeam, currentInningsBalls) {
   const batting = getLineup(battingTeam).batters;
   const bowling = getLineup(bowlingTeam).bowlers;
 
-  const wickets = currentInningsBalls.filter((b) => b.is_wicket).length;
-  const legalBalls = currentInningsBalls.filter((b) => b.is_legal).length;
+  let strikerIdx = 0;
+  let nonStrikerIdx = 1;
+  let nextBatterIdx = 2;
+  let legalBalls = 0;
+
+  for (const ball of currentInningsBalls) {
+    const runningRuns =
+      ball.extra_type === 'wide'
+        ? 0
+        : Number(ball.runs_off_bat || 0) +
+          (ball.extra_type === 'bye' || ball.extra_type === 'legbye' ? Number(ball.extras || 0) : 0);
+
+    if (runningRuns % 2 === 1) {
+      [strikerIdx, nonStrikerIdx] = [nonStrikerIdx, strikerIdx];
+    }
+
+    if (ball.is_wicket && nextBatterIdx < batting.length) {
+      strikerIdx = nextBatterIdx;
+      nextBatterIdx += 1;
+    }
+
+    if (ball.is_legal) {
+      legalBalls += 1;
+      if (legalBalls % 6 === 0) {
+        [strikerIdx, nonStrikerIdx] = [nonStrikerIdx, strikerIdx];
+      }
+    }
+  }
+
   const overIndex = Math.floor(legalBalls / 6);
-
-  const strikerIdx = Math.min(wickets, batting.length - 1);
-  const nonStrikerIdx = Math.min(wickets + 1, batting.length - 1);
-  const batter = currentInningsBalls.length % 2 === 0 ? batting[strikerIdx] : batting[nonStrikerIdx];
-  const bowler = bowling[overIndex % bowling.length];
-
-  return { batter, bowler };
+  return {
+    batter: batting[strikerIdx] || batting[batting.length - 1],
+    nonStriker: batting[nonStrikerIdx] || batting[batting.length - 1],
+    bowler: bowling[overIndex % bowling.length],
+  };
 }
 
 /**
@@ -377,6 +417,7 @@ function stopDemoSimulator() {
 }
 
 module.exports = {
+  getCurrentParticipants,
   recordNextBall,
   startDemoSimulator,
   stopDemoSimulator,

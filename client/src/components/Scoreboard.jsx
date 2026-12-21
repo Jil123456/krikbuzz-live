@@ -15,6 +15,8 @@ export function Scoreboard({
   isAdmin,
   onSimulate,
   simulating,
+  alertsEnabled,
+  onEnableAlerts,
 }) {
   if (!match || !scoreboard) {
     return (
@@ -39,6 +41,17 @@ export function Scoreboard({
             <span className="pulse-dot" aria-hidden="true" />
             {label}
           </span>
+          {onEnableAlerts && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onEnableAlerts}
+              aria-pressed={alertsEnabled}
+              title={alertsEnabled ? 'Wicket push notifications enabled' : 'Enable browser wicket notifications'}
+            >
+              {alertsEnabled ? '🔔 Alerts On' : '🔕 Alerts'}
+            </button>
+          )}
           {isAdmin && (
             <button
               type="button"
@@ -82,6 +95,12 @@ export function Scoreboard({
               <div className="metric-value">{scoreboard.target}</div>
             </div>
           )}
+          {firstInningsDone && scoreboard.requiredRunRate !== null && (
+            <div className="metric">
+              <div className="metric-label">RRR</div>
+              <div className="metric-value">{Number(scoreboard.requiredRunRate).toFixed(2)}</div>
+            </div>
+          )}
           {firstInningsDone && scoreboard.innings1 && (
             <div className="metric">
               <div className="metric-label">{scoreboard.innings1.team} 1st</div>
@@ -92,6 +111,34 @@ export function Scoreboard({
           )}
         </div>
       </div>
+
+      {firstInningsDone && scoreboard.runsNeeded !== null && scoreboard.runsNeeded > 0 && (
+        <p className="chase-line">
+          {scoreboard.battingTeam} need <strong>{scoreboard.runsNeeded}</strong> runs from{' '}
+          <strong>{scoreboard.ballsRemaining}</strong> balls to win
+        </p>
+      )}
+
+      {(scoreboard.striker || scoreboard.currentBowler || scoreboard.lastWicket) && (
+        <div className="match-info-strip">
+          {scoreboard.striker && (
+            <span>
+              <strong className="info-tag">BAT</strong> {scoreboard.striker.name}* {scoreboard.striker.runs}({scoreboard.striker.balls})
+              {scoreboard.nonStriker ? ` · ${scoreboard.nonStriker.name} ${scoreboard.nonStriker.runs}(${scoreboard.nonStriker.balls})` : ''}
+            </span>
+          )}
+          {scoreboard.currentBowler && (
+            <span>
+              <strong className="info-tag">BOWL</strong> {scoreboard.currentBowler}
+            </span>
+          )}
+          {scoreboard.lastWicket && (
+            <span>
+              <strong className="info-tag wicket-tag">LAST WKT</strong> {scoreboard.lastWicket.batter} ({scoreboard.lastWicket.over})
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="recent-strip">
         <div className="recent-balls" aria-label="Recent deliveries">

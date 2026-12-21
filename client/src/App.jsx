@@ -19,12 +19,16 @@ const TABS = [
 
 export default function App() {
   const [matchId] = useState('demo')
+  const [reloadKey, setReloadKey] = useState(0)
   const [activeTab, setActiveTab] = useState('feed')
   const [token, setToken] = useState(() => window.localStorage.getItem(TOKEN_KEY) || '')
   const [user, setUser] = useState(null)
   const [authModal, setAuthModal] = useState({ open: false, mode: 'login' })
   const [simulating, setSimulating] = useState(false)
   const [simError, setSimError] = useState(null)
+  const [alertsEnabled, setAlertsEnabled] = useState(
+    () => typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted'
+  )
 
   const {
     match,
@@ -33,11 +37,29 @@ export default function App() {
     chatMessages,
     leaderboard,
     inningsSummary,
+    wicketAlert,
+    clearWicketAlert,
     usingCache,
     connectionState,
     loading,
     error,
-  } = useMatchSocket(matchId)
+  } = useMatchSocket(matchId, reloadKey)
+
+  useEffect(() => {
+    if (!wicketAlert) return undefined
+    const timer = window.setTimeout(clearWicketAlert, 5500)
+    return () => window.clearTimeout(timer)
+  }, [wicketAlert, clearWicketAlert])
+
+  const handleEnableAlerts = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return
+    if (window.Notification.permission === 'granted') {
+      setAlertsEnabled(true)
+      return
+    }
+    const perm = await window.Notification.requestPermission()
+    setAlertsEnabled(perm === 'granted')
+  }
 
   // Restore user session from saved JWT on load
   useEffect(() => {
@@ -151,8 +173,20 @@ export default function App() {
 
       <main id="main-content" className="main-content">
         {error && (
-          <div className="alert error" role="alert">
-            {error} — make sure the backend server is running on port 4000.
+          <div className="alert error" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <span>{error} — make sure the backend server is running on port 4000.</span>
+            <button type="button" className="btn btn-sm" onClick={() => setReloadKey((k) => k + 1)}>
+              Retry
+            </button>
+          </div>
+        )}
+
+        {wicketAlert && (
+          <div className="alert wicket-toast" role="status" aria-live="assertive">
+            <span>{wicketAlert.text}</span>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={clearWicketAlert} aria-label="Dismiss wicket alert">
+              ✕
+            </button>
           </div>
         )}
 
@@ -176,6 +210,8 @@ export default function App() {
           isAdmin={user?.role === 'admin'}
           onSimulate={handleSimulate}
           simulating={simulating}
+          alertsEnabled={alertsEnabled}
+          onEnableAlerts={typeof window !== 'undefined' && 'Notification' in window ? handleEnableAlerts : null}
         />
 
         {inningsSummary && Array.isArray(inningsSummary.highlights) && (

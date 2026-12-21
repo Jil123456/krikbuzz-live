@@ -26,8 +26,8 @@ router.post('/signup', async (req, res) => {
   if (!EMAIL_RE.test(email)) {
     return res.status(400).json({ error: 'A valid email is required' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters' });
   }
   if (name.length < 1 || name.length > 100) {
     return res.status(400).json({ error: 'Name must be between 1 and 100 characters' });

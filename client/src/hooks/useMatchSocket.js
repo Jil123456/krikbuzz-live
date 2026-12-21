@@ -21,18 +21,36 @@ function writeCachedSnapshot(matchId, payload) {
   }
 }
 
+function readLastSeq(matchId) {
+  try {
+    const val = Number(window.localStorage.getItem(`krikbuzz_seq_${matchId}`))
+    return Number.isInteger(val) && val > 0 ? val : 0
+  } catch {
+    return 0
+  }
+}
+
+function writeLastSeq(matchId, seq) {
+  try {
+    window.localStorage.setItem(`krikbuzz_seq_${matchId}`, String(seq))
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Manages REST hydration + WebSocket realtime stream with automatic
  * exponential-backoff reconnect, lossless `?since=<lastSeq>` replay,
- * and offline cached scorecard fallback.
+ * persisted cursor, wicket notifications, and offline cached scorecard fallback.
  */
-export function useMatchSocket(matchId) {
+export function useMatchSocket(matchId, reloadKey = 0) {
   const [match, setMatch] = useState(null)
   const [scoreboard, setScoreboard] = useState(null)
   const [balls, setBalls] = useState([])
   const [chatMessages, setChatMessages] = useState([])
   const [leaderboard, setLeaderboard] = useState([])
   const [inningsSummary, setInningsSummary] = useState(null)
+  const [wicketAlert, setWicketAlert] = useState(null)
   const [usingCache, setUsingCache] = useState(false)
   const [connectionState, setConnectionState] = useState('connecting') // 'connecting' | 'live' | 'reconnecting' | 'offline'
   const [loading, setLoading] = useState(true)
@@ -48,11 +66,14 @@ export function useMatchSocket(matchId) {
     if (!matchId) return undefined
 
     cancelledRef.current = false
-    lastSeqRef.current = 0
+    lastSeqRef.current = readLastSeq(matchId)
     retryCountRef.current = 0
 
     const connectWs = () => {
       if (cancelledRef.current) return
+      if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
+        return
+      }
       const since = lastSeqRef.current
       const ws = new WebSocket(buildWsUrl(matchId, since))
       wsRef.current = ws
@@ -79,8 +100,9 @@ export function useMatchSocket(matchId) {
           if (msg.match) setMatch(msg.match)
           if (msg.scoreboard) {
             setScoreboard(msg.scoreboard)
-            if (typeof msg.scoreboard.lastSeq === 'number') {
-              lastSeqRef.current = Math.max(lastSeqRef.current, msg.scoreboard.lastSeq)
+            if (typeof msg.scoreboard.lastSeq === 'number' && msg.scoreboard.lastSeq > lastSeqRef.current) {
+              lastSeqRef.current = msg.scoreboard.lastSeq
+              writeLastSeq(matchId, lastSeqRef.current)
             }
           }
           return
@@ -88,7 +110,11 @@ export function useMatchSocket(matchId) {
 
         if (msg.type === 'ball') {
           const seq = Number(msg.seq)
-          if (seq > lastSeqRef.current) lastSeqRef.current = seq
+          const wasNewLive = seq > lastSeqRef.current
+          if (wasNewLive) {
+            lastSeqRef.current = seq
+            writeLastSeq(matchId, seq)
+          }
           if (msg.scoreboard) setScoreboard(msg.scoreboard)
 
           setBalls((prev) => {
@@ -97,6 +123,26 @@ export function useMatchSocket(matchId) {
             next.sort((a, b) => a.seq - b.seq)
             return next.length > MAX_BALLS_KEPT ? next.slice(-MAX_BALLS_KEPT) : next
           })
+
+          if (wasNewLive && msg.isWicket) {
+            setWicketAlert({
+              seq,
+              text: `WICKET! ${msg.dismissedBatter || msg.batter} (${msg.wicketType || 'out'}) — bowled by ${msg.bowler}`,
+            })
+            if (
+              typeof window !== 'undefined' &&
+              'Notification' in window &&
+              window.Notification.permission === 'granted'
+            ) {
+              try {
+                new window.Notification('Krikbuzz Live — Wicket!', {
+                  body: `${msg.dismissedBatter || msg.batter} is out (${msg.wicketType || 'wicket'}) off ${msg.bowler}.`,
+                })
+              } catch {
+                // ignore notification errors
+              }
+            }
+          }
           return
         }
 
@@ -156,6 +202,7 @@ export function useMatchSocket(matchId) {
         const hydratedBalls = Array.isArray(ballsData.balls) ? ballsData.balls : []
         const latestSeq = hydratedBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
         lastSeqRef.current = Math.max(lastSeqRef.current, latestSeq, Number(matchData.scoreboard?.lastSeq || 0))
+        writeLastSeq(matchId, lastSeqRef.current)
         const trimmedBalls = hydratedBalls.slice(-MAX_BALLS_KEPT)
         setBalls(trimmedBalls)
         writeCachedSnapshot(matchId, {
@@ -198,7 +245,7 @@ export function useMatchSocket(matchId) {
         wsRef.current = null
       }
     }
-  }, [matchId])
+  }, [matchId, reloadKey])
 
   return {
     match,
@@ -208,6 +255,8 @@ export function useMatchSocket(matchId) {
     leaderboard,
     setLeaderboard,
     inningsSummary,
+    wicketAlert,
+    clearWicketAlert: () => setWicketAlert(null),
     usingCache,
     connectionState,
     loading,

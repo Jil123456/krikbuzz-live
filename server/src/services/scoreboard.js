@@ -142,8 +142,14 @@ function computeScoreboard(rawBalls, match) {
     const inn = inningsMap[num];
     inn.overs = formatOvers(inn.legalBalls);
     inn.runRate = calcRunRate(inn.runs, inn.legalBalls);
+    for (const batter of battersByInnings[num].values()) {
+      batter.strikeRate =
+        batter.balls > 0 ? Number(((batter.runs * 100) / batter.balls).toFixed(2)) : 0;
+    }
     for (const bowler of bowlersByInnings[num].values()) {
       bowler.overs = formatOvers(bowler.legalBalls);
+      bowler.economy =
+        bowler.legalBalls > 0 ? Number(((bowler.runs * 6) / bowler.legalBalls).toFixed(2)) : 0;
     }
   }
 
@@ -152,6 +158,45 @@ function computeScoreboard(rawBalls, match) {
   const target = currentInnings === 2 ? inningsMap[1].runs + 1 : null;
   const currentOver = Math.min(oversLimit, Math.floor(active.legalBalls / 6) + 1);
   const ballsInCurrentOver = active.legalBalls % 6;
+
+  const totalBallsLimit = oversLimit * 6;
+  const ballsRemaining = Math.max(0, totalBallsLimit - active.legalBalls);
+  const runsNeeded = target !== null ? Math.max(0, target - active.runs) : null;
+  const requiredRunRate =
+    target !== null && ballsRemaining > 0 && runsNeeded > 0
+      ? Number(((runsNeeded * 6) / ballsRemaining).toFixed(2))
+      : target !== null && runsNeeded === 0
+        ? 0
+        : null;
+
+  const activeInningsBalls = balls.filter((b) => b.innings === currentInnings);
+  const activeBatters = Array.from(battersByInnings[currentInnings].values());
+  const notOutBatters = activeBatters.filter((b) => !b.out);
+  const striker = notOutBatters[0] || null;
+  const nonStriker = notOutBatters[1] || null;
+  const currentBowlerName =
+    activeInningsBalls.length > 0 ? activeInningsBalls[activeInningsBalls.length - 1].bowler : null;
+  const lastWicketBall = [...activeInningsBalls].reverse().find((b) => b.isWicket) || null;
+  const lastWicket = lastWicketBall
+    ? {
+        batter: lastWicketBall.dismissedBatter || lastWicketBall.batter,
+        bowler: lastWicketBall.bowler,
+        wicketType: lastWicketBall.wicketType,
+        over: `${Math.max(0, lastWicketBall.over - 1)}.${Math.min(6, Math.max(1, lastWicketBall.ballInOver))}`,
+      }
+    : null;
+
+  const overTotalsMap = new Map();
+  for (const b of activeInningsBalls) {
+    if (!overTotalsMap.has(b.over)) {
+      overTotalsMap.set(b.over, { over: b.over, runs: 0, wickets: 0, legalBalls: 0 });
+    }
+    const entry = overTotalsMap.get(b.over);
+    entry.runs += b.totalRuns;
+    if (b.isWicket) entry.wickets += 1;
+    if (b.isLegal) entry.legalBalls += 1;
+  }
+  const overBreakdown = Array.from(overTotalsMap.values()).sort((a, b) => a.over - b.over);
 
   return {
     innings: currentInnings,
@@ -165,13 +210,21 @@ function computeScoreboard(rawBalls, match) {
     runRate: active.runRate,
     extras: active.extras,
     target,
+    runsNeeded,
+    ballsRemaining,
+    requiredRunRate,
     currentOver,
     ballsInCurrentOver,
+    striker,
+    nonStriker,
+    currentBowler: currentBowlerName,
+    lastWicket,
+    overBreakdown,
     lastSeq: lastBall ? lastBall.seq : cycleStartSeq,
     lastBall,
     innings1: inningsMap[1],
     innings2: inningsMap[2],
-    batters: Array.from(battersByInnings[currentInnings].values()),
+    batters: activeBatters,
     bowlers: Array.from(bowlersByInnings[currentInnings].values()),
   };
 }

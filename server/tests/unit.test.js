@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
+const { getCurrentParticipants } = require('../src/services/ballSimulator');
 const { runsToBucket, scorePrediction } = require('../src/services/predictions');
 const { createRateLimiter } = require('../src/services/rateLimit');
 const {
@@ -61,6 +62,52 @@ test('scoreboard counts legal balls only for overs and run rate', () => {
   assert.equal(formatOvers(12), '2.0');
   assert.equal(formatOvers(13), '2.1');
   assert.equal(calcRunRate(10, 0), 0);
+  assert.ok(sb.batters[0].strikeRate > 0);
+  assert.ok(sb.bowlers[0].economy > 0);
+  assert.ok(sb.lastWicket && sb.lastWicket.batter === 'R. Sharma');
+  assert.equal(sb.overBreakdown.length, 1);
+  assert.equal(sb.overBreakdown[0].runs, 9);
+});
+
+test('scoreboard computes target, runsNeeded, and requiredRunRate in 2nd innings', () => {
+  const match = { team_a: 'IND', team_b: 'AUS', overs_limit: 2, current_innings: 2, cycle_start_seq: 0 };
+  const balls = [
+    { seq: 1, innings: 1, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc' },
+    { seq: 2, innings: 1, over_num: 1, ball_in_over: 2, is_legal: true, runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc' },
+    { seq: 3, innings: 2, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 4, extras: 0, extra_type: null, total_runs: 4, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'T. Head', bowler: 'J. Bumrah' },
+  ];
+  const sb = computeScoreboard(balls, match);
+  assert.equal(sb.target, 13);
+  assert.equal(sb.runsNeeded, 9);
+  assert.equal(sb.ballsRemaining, 11);
+  assert.equal(sb.requiredRunRate, Number(((9 * 6) / 11).toFixed(2)));
+});
+
+test('simulator rotates strike on odd runs, wickets, and end of over', () => {
+  const start = getCurrentParticipants('IND', 'AUS', []);
+  assert.equal(start.batter, 'R. Sharma');
+  assert.equal(start.nonStriker, 'Y. Jaiswal');
+
+  // Odd run rotates strike
+  const afterSingle = getCurrentParticipants('IND', 'AUS', [
+    { is_legal: true, runs_off_bat: 1, extras: 0, extra_type: null, is_wicket: false },
+  ]);
+  assert.equal(afterSingle.batter, 'Y. Jaiswal');
+
+  // Wicket brings in #3 (V. Kohli)
+  const afterWicket = getCurrentParticipants('IND', 'AUS', [
+    { is_legal: true, runs_off_bat: 0, extras: 0, extra_type: null, is_wicket: true },
+  ]);
+  assert.equal(afterWicket.batter, 'V. Kohli');
+  assert.equal(afterWicket.nonStriker, 'Y. Jaiswal');
+
+  // 6 legal dot balls swap strike at end of over and change bowler
+  const sixDots = Array.from({ length: 6 }, () => ({
+    is_legal: true, runs_off_bat: 0, extras: 0, extra_type: null, is_wicket: false,
+  }));
+  const nextOver = getCurrentParticipants('IND', 'AUS', sixDots);
+  assert.equal(nextOver.batter, 'Y. Jaiswal');
+  assert.notEqual(nextOver.bowler, start.bowler);
 });
 
 test('predictions bucket mapping and 10/3/0 scoring matrix', () => {

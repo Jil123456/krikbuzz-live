@@ -1,9 +1,20 @@
 import { formatBallOverLabel, getBallChipInfo } from '../utils/ballChip'
 
+function formatBallTime(iso) {
+  if (!iso) return ''
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
 export function BallFeed({ balls, scoreboard }) {
   const reversed = [...balls].reverse()
   const batters = scoreboard?.batters || []
   const bowlers = scoreboard?.bowlers || []
+  const overBreakdown = scoreboard?.overBreakdown || []
+  const maxOverRuns = Math.max(10, ...overBreakdown.map((o) => o.runs))
 
   return (
     <div className="card">
@@ -41,7 +52,9 @@ export function BallFeed({ balls, scoreboard }) {
                     <span className="feed-matchup">
                       {ball.bowler} to {ball.batter}
                     </span>
-                    <span className="feed-seq">#{ball.seq}</span>
+                    <span className="feed-seq">
+                      {ball.createdAt ? `${formatBallTime(ball.createdAt)} · ` : ''}#{ball.seq}
+                    </span>
                   </div>
                   {ball.commentary ? (
                     <p className="feed-commentary">{ball.commentary}</p>
@@ -66,6 +79,7 @@ export function BallFeed({ balls, scoreboard }) {
                   <th className="num">B</th>
                   <th className="num">4s</th>
                   <th className="num">6s</th>
+                  <th className="num">SR</th>
                 </tr>
               </thead>
               <tbody>
@@ -79,6 +93,13 @@ export function BallFeed({ balls, scoreboard }) {
                     <td className="num">{b.balls}</td>
                     <td className="num">{b.fours}</td>
                     <td className="num">{b.sixes}</td>
+                    <td className="num">
+                      {b.strikeRate !== undefined
+                        ? Number(b.strikeRate).toFixed(1)
+                        : b.balls > 0
+                          ? ((b.runs * 100) / b.balls).toFixed(1)
+                          : '0.0'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -93,6 +114,7 @@ export function BallFeed({ balls, scoreboard }) {
                   <th className="num">O</th>
                   <th className="num">R</th>
                   <th className="num">W</th>
+                  <th className="num">Econ</th>
                 </tr>
               </thead>
               <tbody>
@@ -102,10 +124,43 @@ export function BallFeed({ balls, scoreboard }) {
                     <td className="num">{w.overs}</td>
                     <td className="num">{w.runs}</td>
                     <td className="num">{w.wickets}</td>
+                    <td className="num">
+                      {w.economy !== undefined
+                        ? Number(w.economy).toFixed(2)
+                        : w.legalBalls > 0
+                          ? ((w.runs * 6) / w.legalBalls).toFixed(2)
+                          : '0.00'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {overBreakdown.length > 0 && (
+        <div className="over-chart-card">
+          <div className="panel-heading" style={{ marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: '0.88rem' }}>Runs per over (Innings {scoreboard.innings})</h3>
+            <span className="panel-sub">Red dot = wicket</span>
+          </div>
+          <div className="over-bars" role="img" aria-label="Runs per over bar chart">
+            {overBreakdown.map((ov) => {
+              const heightPct = Math.max(8, Math.round((ov.runs / maxOverRuns) * 100))
+              return (
+                <div key={ov.over} className="over-bar-col" title={`Over ${ov.over}: ${ov.runs} runs, ${ov.wickets} wicket(s)`}>
+                  <span className="over-bar-runs">{ov.runs}</span>
+                  <div className="over-bar-track">
+                    <div className={`over-bar-fill ${ov.wickets > 0 ? 'has-wkt' : ''}`} style={{ height: `${heightPct}%` }} />
+                  </div>
+                  <span className="over-bar-num">
+                    {ov.over}
+                    {ov.wickets > 0 && <span className="wkt-dot" aria-label={`${ov.wickets} wicket`} />}
+                  </span>
+                </div>
+              )
+            })}
           </div>
         </div>
       )}

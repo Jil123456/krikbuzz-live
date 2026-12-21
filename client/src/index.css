@@ -997,3 +997,145 @@ button:disabled {
     display: none;
   }
 }
+
+/* Password show/hide */
+.password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-wrap .text-input {
+  padding-right: 62px;
+}
+
+.pw-toggle {
+  position: absolute;
+  right: 4px;
+  font-size: 0.74rem;
+  color: var(--sky);
+}
+
+/* Match info strip & chase line */
+.chase-line {
+  margin: 12px 0 0;
+  font-size: 0.86rem;
+  color: var(--amber);
+}
+
+.match-info-strip {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.info-tag {
+  font-size: 0.66rem;
+  letter-spacing: 0.05em;
+  color: var(--emerald);
+  margin-right: 4px;
+}
+
+.wicket-tag {
+  color: #fca5a5;
+}
+
+/* Wicket toast */
+.alert.wicket-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.28), rgba(239, 68, 68, 0.14));
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #fee2e2;
+  font-weight: 700;
+}
+
+/* Over-by-over runs bar chart */
+.over-chart-card {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.over-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.over-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 24px;
+  flex: 1;
+}
+
+.over-bar-runs {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.over-bar-track {
+  width: 100%;
+  max-width: 26px;
+  height: 68px;
+  border-radius: 6px;
+  background: rgba(7, 17, 26, 0.55);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.over-bar-fill {
+  width: 100%;
+  border-radius: 6px 6px 0 0;
+  background: linear-gradient(180deg, #10b981, #0ea5e9);
+}
+
+.over-bar-fill.has-wkt {
+  background: linear-gradient(180deg, #ef4444, #f59e0b);
+}
+
+.over-bar-num {
+  position: relative;
+  font-size: 0.66rem;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.wkt-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--crimson);
+  margin-left: 2px;
+  vertical-align: middle;
+}
+
+/* Accessibility: respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .conn-pill.live .pulse-dot,
+  .skeleton {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
