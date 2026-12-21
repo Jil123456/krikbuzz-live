@@ -45,6 +45,9 @@ router.get('/:id', async (req, res) => {
   return res.json({
     match: formatMatch(row),
     scoreboard: computeScoreboard(ballsRes.rows, row),
+    // Return only the latest 30 deliveries for fast initial page render.
+    // Full replay remains available at GET /api/matches/:id/balls?since=<seq>.
+    recentBalls: ballsRes.rows.slice(-30).map(formatBall),
   });
 });
 

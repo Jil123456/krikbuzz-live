@@ -188,33 +188,46 @@ export function useMatchSocket(matchId, reloadKey = 0) {
 
     const hydrate = async () => {
       try {
-        const [matchData, ballsData, chatData, lbData] = await Promise.all([
-          api.getMatch(matchId),
-          api.getBalls(matchId, 0),
-          api.getChat(matchId, 50),
-          api.getLeaderboard(matchId),
-        ])
+        // Fast initial render: fetch match + scoreboard + latest 30 balls only
+        // (avoids downloading the entire historical balls?since=0 payload on load).
+        const matchData = await api.getMatch(matchId)
         if (cancelledRef.current) return
 
         setMatch(matchData.match)
         setScoreboard(matchData.scoreboard)
         setUsingCache(false)
-        const hydratedBalls = Array.isArray(ballsData.balls) ? ballsData.balls : []
-        const latestSeq = hydratedBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
-        lastSeqRef.current = Math.max(lastSeqRef.current, latestSeq, Number(matchData.scoreboard?.lastSeq || 0))
+
+        const recentBalls = Array.isArray(matchData.recentBalls) ? matchData.recentBalls : []
+        const latestSeq = recentBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
+        lastSeqRef.current = Math.max(
+          lastSeqRef.current,
+          latestSeq,
+          Number(matchData.scoreboard?.lastSeq || 0)
+        )
+        setBalls(recentBalls.slice(-MAX_BALLS_KEPT))
         writeLastSeq(matchId, lastSeqRef.current)
-        const trimmedBalls = hydratedBalls.slice(-MAX_BALLS_KEPT)
-        setBalls(trimmedBalls)
         writeCachedSnapshot(matchId, {
           match: matchData.match,
           scoreboard: matchData.scoreboard,
-          balls: trimmedBalls.slice(-20),
+          balls: recentBalls.slice(-20),
           savedAt: new Date().toISOString(),
         })
-        setChatMessages(Array.isArray(chatData.messages) ? chatData.messages : [])
-        setLeaderboard(Array.isArray(lbData.leaderboard) ? lbData.leaderboard : [])
         setLoading(false)
         connectWs()
+
+        // Non-blocking background hydration for Chat and Leaderboard tabs.
+        Promise.allSettled([
+          api.getChat(matchId, 50),
+          api.getLeaderboard(matchId),
+        ]).then(([chatResult, lbResult]) => {
+          if (cancelledRef.current) return
+          if (chatResult.status === 'fulfilled' && Array.isArray(chatResult.value?.messages)) {
+            setChatMessages(chatResult.value.messages)
+          }
+          if (lbResult.status === 'fulfilled' && Array.isArray(lbResult.value?.leaderboard)) {
+            setLeaderboard(lbResult.value.leaderboard)
+          }
+        })
       } catch (err) {
         if (cancelledRef.current) return
         const cached = readCachedSnapshot(matchId)
