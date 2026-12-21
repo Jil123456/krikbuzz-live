@@ -1,0 +1,327 @@
+const { pool } = require('../db');
+const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
+const { broadcastBall } = require('../ws/hub');
+
+const TEAM_LINEUPS = {
+  IND: {
+    batters: [
+      'R. Sharma',
+      'Y. Jaiswal',
+      'V. Kohli',
+      'S. Yadav',
+      'H. Pandya',
+      'R. Pant',
+      'R. Jadeja',
+      'A. Patel',
+      'J. Bumrah',
+      'A. Singh',
+      'M. Siraj',
+    ],
+    bowlers: ['J. Bumrah', 'A. Singh', 'M. Siraj', 'H. Pandya', 'R. Jadeja', 'A. Patel'],
+  },
+  AUS: {
+    batters: [
+      'T. Head',
+      'D. Warner',
+      'M. Marsh',
+      'G. Maxwell',
+      'M. Stoinis',
+      'T. David',
+      'M. Wade',
+      'P. Cummins',
+      'M. Starc',
+      'A. Zampa',
+      'J. Hazlewood',
+    ],
+    bowlers: ['M. Starc', 'J. Hazlewood', 'P. Cummins', 'A. Zampa', 'M. Stoinis', 'G. Maxwell'],
+  },
+};
+
+const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'caught', 'run out', 'stumped'];
+
+const DEFAULT_SIM_INTERVAL_MS = 2500;
+const MAX_WICKETS = 10;
+
+// In-process per-match mutex so concurrent simulator ticks & admin calls never race on seq.
+const matchLocks = new Map();
+let demoTimer = null;
+
+function withMatchLock(matchId, fn) {
+  const prev = matchLocks.get(matchId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  matchLocks.set(
+    matchId,
+    next.catch(() => {})
+  );
+  return next;
+}
+
+function getLineup(teamName) {
+  return (
+    TEAM_LINEUPS[teamName] || {
+      batters: [
+        `${teamName} Batter 1`,
+        `${teamName} Batter 2`,
+        `${teamName} Batter 3`,
+        `${teamName} Batter 4`,
+        `${teamName} Batter 5`,
+        `${teamName} Batter 6`,
+        `${teamName} Batter 7`,
+        `${teamName} Batter 8`,
+        `${teamName} Batter 9`,
+        `${teamName} Batter 10`,
+        `${teamName} Batter 11`,
+      ],
+      bowlers: [
+        `${teamName} Bowler 1`,
+        `${teamName} Bowler 2`,
+        `${teamName} Bowler 3`,
+        `${teamName} Bowler 4`,
+        `${teamName} Bowler 5`,
+      ],
+    }
+  );
+}
+
+function pickRandomOutcome() {
+  const roll = Math.random();
+  if (roll < 0.05) {
+    return { isLegal: false, runsOffBat: 0, extras: 1, extraType: 'wide', isWicket: false, wicketType: null };
+  }
+  if (roll < 0.08) {
+    const runs = Math.random() < 0.35 ? 4 : Math.random() < 0.5 ? 1 : 0;
+    return { isLegal: false, runsOffBat: runs, extras: 1, extraType: 'noball', isWicket: false, wicketType: null };
+  }
+  if (roll < 0.13) {
+    const wicketType = WICKET_TYPES[Math.floor(Math.random() * WICKET_TYPES.length)];
+    return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: true, wicketType };
+  }
+  if (roll < 0.38) {
+    return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  }
+  if (roll < 0.68) {
+    return { isLegal: true, runsOffBat: 1, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  }
+  if (roll < 0.80) {
+    return { isLegal: true, runsOffBat: 2, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  }
+  if (roll < 0.92) {
+    return { isLegal: true, runsOffBat: 4, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  }
+  return { isLegal: true, runsOffBat: 6, extras: 0, extraType: null, isWicket: false, wicketType: null };
+}
+
+function getCurrentParticipants(battingTeam, bowlingTeam, currentInningsBalls) {
+  const batting = getLineup(battingTeam).batters;
+  const bowling = getLineup(bowlingTeam).bowlers;
+
+  const wickets = currentInningsBalls.filter((b) => b.is_wicket).length;
+  const legalBalls = currentInningsBalls.filter((b) => b.is_legal).length;
+  const overIndex = Math.floor(legalBalls / 6);
+
+  const strikerIdx = Math.min(wickets, batting.length - 1);
+  const nonStrikerIdx = Math.min(wickets + 1, batting.length - 1);
+  const batter = currentInningsBalls.length % 2 === 0 ? batting[strikerIdx] : batting[nonStrikerIdx];
+  const bowler = bowling[overIndex % bowling.length];
+
+  return { batter, bowler };
+}
+
+/**
+ * Records the next delivery for a match inside a Postgres transaction,
+ * automatically transitioning innings and looping when a match completes.
+ * Broadcasts the committed ball immediately over WebSocket.
+ */
+async function recordNextBall(matchId, { loop = false } = {}) {
+  return withMatchLock(matchId, async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const matchRes = await client.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', [matchId]);
+      if (matchRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        const err = new Error(`Match "${matchId}" not found`);
+        err.statusCode = 404;
+        throw err;
+      }
+
+      let match = matchRes.rows[0];
+
+      const maxSeqRes = await client.query(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM balls WHERE match_id = $1',
+        [matchId]
+      );
+      const lastSeqOverall = Number(maxSeqRes.rows[0].max_seq);
+      const nextSeq = lastSeqOverall + 1;
+
+      let cycleStartSeq = Number(match.cycle_start_seq || 0);
+      let currentInnings = Number(match.current_innings);
+      let battingTeam = match.batting_team;
+      let bowlingTeam = match.bowling_team;
+      const oversLimit = Number(match.overs_limit);
+
+      // Load balls from the current cycle to check innings/match state.
+      let cycleBallsRes = await client.query(
+        `SELECT * FROM balls
+         WHERE match_id = $1 AND seq > $2
+         ORDER BY seq ASC`,
+        [matchId, cycleStartSeq]
+      );
+      let cycleBalls = cycleBallsRes.rows;
+
+      // If previous delivery completed the match (and looping is enabled), start a fresh cycle
+      // while keeping `seq` strictly increasing forever so reconnect replay never breaks.
+      if (loop && match.status === 'completed') {
+        cycleStartSeq = lastSeqOverall;
+        currentInnings = 1;
+        battingTeam = match.team_a;
+        bowlingTeam = match.team_b;
+        cycleBalls = [];
+        const updated = await client.query(
+          `UPDATE matches
+           SET status = 'live', current_innings = 1, batting_team = $2, bowling_team = $3,
+               cycle_start_seq = $4, updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [matchId, battingTeam, bowlingTeam, cycleStartSeq]
+        );
+        match = updated.rows[0];
+      }
+
+      const inningsBalls = cycleBalls.filter((b) => Number(b.innings) === currentInnings);
+      const legalBallsBefore = inningsBalls.filter((b) => b.is_legal).length;
+      const overNum = Math.floor(legalBallsBefore / 6) + 1;
+      const ballsThisOver = inningsBalls.filter((b) => Number(b.over_num) === overNum).length;
+      const ballInOver = ballsThisOver + 1;
+
+      const { batter, bowler } = getCurrentParticipants(battingTeam, bowlingTeam, inningsBalls);
+      const outcome = pickRandomOutcome();
+      const totalRuns = outcome.runsOffBat + outcome.extras;
+      const dismissedBatter = outcome.isWicket ? batter : null;
+
+      const insertRes = await client.query(
+        `INSERT INTO balls (
+           match_id, seq, innings, over_num, ball_in_over, is_legal,
+           runs_off_bat, extras, extra_type, total_runs,
+           is_wicket, wicket_type, dismissed_batter, batter, bowler
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         RETURNING *`,
+        [
+          matchId,
+          nextSeq,
+          currentInnings,
+          overNum,
+          ballInOver,
+          outcome.isLegal,
+          outcome.runsOffBat,
+          outcome.extras,
+          outcome.extraType,
+          totalRuns,
+          outcome.isWicket,
+          outcome.wicketType,
+          dismissedBatter,
+          batter,
+          bowler,
+        ]
+      );
+
+      const newBallRow = insertRes.rows[0];
+      const allCycleBallsAfter = [...cycleBalls, newBallRow];
+
+      // Determine innings / match transition after recording this delivery.
+      const innBallsAfter = allCycleBallsAfter.filter((b) => Number(b.innings) === currentInnings);
+      const innLegalAfter = innBallsAfter.filter((b) => b.is_legal).length;
+      const innWicketsAfter = innBallsAfter.filter((b) => b.is_wicket).length;
+      const innRunsAfter = innBallsAfter.reduce((sum, b) => sum + Number(b.total_runs), 0);
+
+      let nextStatus = 'live';
+      let nextInnings = currentInnings;
+      let nextBatting = battingTeam;
+      let nextBowling = bowlingTeam;
+
+      if (currentInnings === 1) {
+        if (innWicketsAfter >= MAX_WICKETS || innLegalAfter >= oversLimit * 6) {
+          nextInnings = 2;
+          nextBatting = match.team_b;
+          nextBowling = match.team_a;
+        }
+      } else {
+        const inn1Runs = allCycleBallsAfter
+          .filter((b) => Number(b.innings) === 1)
+          .reduce((sum, b) => sum + Number(b.total_runs), 0);
+        const chased = innRunsAfter > inn1Runs;
+        if (chased || innWicketsAfter >= MAX_WICKETS || innLegalAfter >= oversLimit * 6) {
+          nextStatus = 'completed';
+        }
+      }
+
+      const updatedMatchRes = await client.query(
+        `UPDATE matches
+         SET status = $2, current_innings = $3, batting_team = $4, bowling_team = $5,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [matchId, nextStatus, nextInnings, nextBatting, nextBowling]
+      );
+      const updatedMatch = updatedMatchRes.rows[0];
+
+      await client.query('COMMIT');
+
+      const scoreboard = computeScoreboard(allCycleBallsAfter, updatedMatch);
+      const ballMessage = {
+        ...formatBall(newBallRow),
+        scoreboard,
+      };
+
+      broadcastBall(matchId, ballMessage);
+
+      return {
+        ball: ballMessage,
+        match: formatMatch(updatedMatch),
+        scoreboard,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
+}
+
+function startDemoSimulator(intervalMs = Number(process.env.SIM_INTERVAL_MS) || DEFAULT_SIM_INTERVAL_MS) {
+  if (demoTimer) return;
+
+  let inFlight = false;
+  const tick = async () => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      await recordNextBall('demo', { loop: true });
+    } catch (err) {
+      console.error('Demo simulator tick failed:', err.message);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  demoTimer = setInterval(tick, intervalMs);
+  if (typeof demoTimer.unref === 'function') {
+    demoTimer.unref();
+  }
+  console.log(`Demo ball simulator started (every ${intervalMs}ms)`);
+}
+
+function stopDemoSimulator() {
+  if (demoTimer) {
+    clearInterval(demoTimer);
+    demoTimer = null;
+  }
+}
+
+module.exports = {
+  recordNextBall,
+  startDemoSimulator,
+  stopDemoSimulator,
+};

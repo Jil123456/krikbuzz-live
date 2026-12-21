@@ -1,9 +1,14 @@
 const path = require('path');
+const http = require('http');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const express = require('express');
 const cors = require('cors');
 const authRouter = require('./routes/auth');
+const matchesRouter = require('./routes/matches');
+const { attachWsHub, closeWsHub } = require('./ws/hub');
+const { startDemoSimulator, stopDemoSimulator } = require('./services/ballSimulator');
+const { pool } = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -16,6 +21,7 @@ app.get('/api/health', (req, res) => {
 });
 
 app.use('/api/auth', authRouter);
+app.use('/api/matches', matchesRouter);
 
 app.use((err, req, res, _next) => {
   if (err && err.type === 'entity.parse.failed') {
@@ -26,9 +32,28 @@ app.use((err, req, res, _next) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, () => {
+  const server = http.createServer(app);
+  attachWsHub(server);
+
+  server.listen(PORT, () => {
     console.log(`Server listening on http://localhost:${PORT}`);
+    if (process.env.DISABLE_SIMULATOR !== 'true') {
+      startDemoSimulator();
+    }
   });
+
+  const shutdown = () => {
+    stopDemoSimulator();
+    closeWsHub();
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+    server.close(() => {
+      pool.end().finally(() => process.exit(0));
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 module.exports = app;

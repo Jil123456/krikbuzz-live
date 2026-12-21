@@ -27,9 +27,14 @@ CREATE TABLE IF NOT EXISTS matches (
   current_innings INT NOT NULL DEFAULT 1 CHECK (current_innings IN (1, 2)),
   batting_team    TEXT NOT NULL,
   bowling_team    TEXT NOT NULL,
+  cycle_start_seq INT NOT NULL DEFAULT 0 CHECK (cycle_start_seq >= 0),
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent migration for existing databases created before cycle_start_seq
+ALTER TABLE matches
+  ADD COLUMN IF NOT EXISTS cycle_start_seq INT NOT NULL DEFAULT 0;
 
 -- M2 & M3: Sequenced ball-by-ball deliveries for live feed, scoreboard & replay
 -- over_num is 1-indexed (1..overs_limit) to align with the predictions API.
