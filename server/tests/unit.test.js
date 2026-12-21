@@ -1,0 +1,120 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
+const { runsToBucket, scorePrediction } = require('../src/services/predictions');
+const { createRateLimiter } = require('../src/services/rateLimit');
+const { moderateMessage, hasOnlyGroundedNumbers, buildMatchFacts } = require('../src/services/ai');
+
+test('scoreboard counts legal balls only for overs and run rate', () => {
+  const match = { team_a: 'IND', team_b: 'AUS', overs_limit: 20, current_innings: 1, cycle_start_seq: 1 };
+  const balls = [
+    // Previous cycle ball (seq 1 <= cycle_start_seq 1) must be excluded
+    {
+      seq: 1, innings: 1, over_num: 1, ball_in_over: 1, is_legal: true,
+      runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6,
+      is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'Old', bowler: 'Old',
+    },
+    {
+      seq: 2, innings: 1, over_num: 1, ball_in_over: 1, is_legal: true,
+      runs_off_bat: 4, extras: 0, extra_type: null, total_runs: 4,
+      is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc',
+    },
+    {
+      seq: 3, innings: 1, over_num: 1, ball_in_over: 2, is_legal: false,
+      runs_off_bat: 0, extras: 1, extra_type: 'wide', total_runs: 1,
+      is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc',
+    },
+    {
+      seq: 4, innings: 1, over_num: 1, ball_in_over: 3, is_legal: false,
+      runs_off_bat: 2, extras: 1, extra_type: 'noball', total_runs: 3,
+      is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc',
+    },
+    {
+      seq: 5, innings: 1, over_num: 1, ball_in_over: 4, is_legal: true,
+      runs_off_bat: 0, extras: 0, extra_type: null, total_runs: 0,
+      is_wicket: true, wicket_type: 'run out', dismissed_batter: 'R. Sharma', batter: 'R. Sharma', bowler: 'M. Starc',
+    },
+    {
+      seq: 6, innings: 1, over_num: 1, ball_in_over: 5, is_legal: true,
+      runs_off_bat: 0, extras: 1, extra_type: 'legbye', total_runs: 1,
+      is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'Y. Jaiswal', bowler: 'M. Starc',
+    },
+  ];
+
+  const sb = computeScoreboard(balls, match);
+  assert.equal(sb.runs, 9);
+  assert.equal(sb.wickets, 1);
+  assert.equal(sb.legalBalls, 3);
+  assert.equal(sb.overs, '0.3');
+  assert.equal(sb.runRate, 18);
+  assert.equal(sb.extras, 3);
+  assert.equal(sb.bowlers[0].wickets, 0);
+  assert.equal(sb.bowlers[0].runs, 8);
+  assert.equal(sb.batters[0].balls, 3);
+  assert.equal(sb.batters[0].out, true);
+  assert.equal(formatOvers(12), '2.0');
+  assert.equal(formatOvers(13), '2.1');
+  assert.equal(calcRunRate(10, 0), 0);
+});
+
+test('predictions bucket mapping and 10/3/0 scoring matrix', () => {
+  assert.equal(runsToBucket(0), '0-5');
+  assert.equal(runsToBucket(5), '0-5');
+  assert.equal(runsToBucket(6), '6-10');
+  assert.equal(runsToBucket(10), '6-10');
+  assert.equal(runsToBucket(11), '11+');
+  assert.equal(runsToBucket(24), '11+');
+
+  assert.equal(scorePrediction('0-5', 4), 10);
+  assert.equal(scorePrediction('0-5', 8), 3);
+  assert.equal(scorePrediction('0-5', 14), 0);
+
+  assert.equal(scorePrediction('6-10', 3), 3);
+  assert.equal(scorePrediction('6-10', 7), 10);
+  assert.equal(scorePrediction('6-10', 12), 3);
+
+  assert.equal(scorePrediction('11+', 2), 0);
+  assert.equal(scorePrediction('11+', 9), 3);
+  assert.equal(scorePrediction('11+', 18), 10);
+});
+
+test('sliding-window rate limiter enforces 5 requests per 10 seconds', () => {
+  const rl = createRateLimiter({ maxRequests: 5, windowMs: 10_000 });
+  const t0 = 1_000;
+  for (let i = 0; i < 5; i++) {
+    assert.equal(rl.check('u1', t0 + i * 100).allowed, true);
+  }
+  const denied = rl.check('u1', t0 + 600);
+  assert.equal(denied.allowed, false);
+  assert.ok(denied.retryAfterMs > 0);
+  assert.equal(rl.check('u2', t0 + 600).allowed, true);
+  assert.equal(rl.check('u1', t0 + 10_001).allowed, true);
+});
+
+test('moderation filter blocks abuse and allows normal cricket chat', async () => {
+  const prevKey = process.env.LLM_API_KEY;
+  delete process.env.LLM_API_KEY;
+  try {
+    const clean = await moderateMessage('What a cover drive from Kohli!');
+    assert.equal(clean.flagged, false);
+    const abusive = await moderateMessage('You are such an idiot');
+    assert.equal(abusive.flagged, true);
+  } finally {
+    if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+  }
+});
+
+test('AI grounding guardrail rejects numbers missing from stored match facts', () => {
+  const match = { id: 'demo', title: 'IND vs AUS', team_a: 'IND', team_b: 'AUS', status: 'live', overs_limit: 20, current_innings: 1, cycle_start_seq: 0 };
+  const balls = [
+    {
+      seq: 1, match_id: 'demo', innings: 1, over_num: 1, ball_in_over: 1, is_legal: true,
+      runs_off_bat: 4, extras: 0, extra_type: null, total_runs: 4,
+      is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc',
+    },
+  ];
+  const facts = buildMatchFacts(match, balls);
+  assert.equal(hasOnlyGroundedNumbers('R. Sharma has scored 4 runs off 1 ball.', facts), true);
+  assert.equal(hasOnlyGroundedNumbers('R. Sharma has scored 73 runs off 29 balls.', facts), false);
+});
