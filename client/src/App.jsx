@@ -1,122 +1,270 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useEffect, useState } from 'react'
+import { api } from './api'
+import { useMatchSocket } from './hooks/useMatchSocket'
+import { AuthModal } from './components/AuthModal'
+import { Scoreboard } from './components/Scoreboard'
+import { BallFeed } from './components/BallFeed'
+import { PredictionsPanel } from './components/PredictionsPanel'
+import { ChatPanel } from './components/ChatPanel'
+import { AskPanel } from './components/AskPanel'
 
-function App() {
-  const [count, setCount] = useState(0)
+const TOKEN_KEY = 'krikbuzz_token'
+
+const TABS = [
+  { id: 'feed', label: 'Live Feed' },
+  { id: 'predict', label: 'Predict' },
+  { id: 'chat', label: 'Fan Chat' },
+  { id: 'ask', label: 'Ask AI' },
+]
+
+export default function App() {
+  const [matchId] = useState('demo')
+  const [activeTab, setActiveTab] = useState('feed')
+  const [token, setToken] = useState(() => window.localStorage.getItem(TOKEN_KEY) || '')
+  const [user, setUser] = useState(null)
+  const [authModal, setAuthModal] = useState({ open: false, mode: 'login' })
+  const [simulating, setSimulating] = useState(false)
+  const [simError, setSimError] = useState(null)
+
+  const {
+    match,
+    scoreboard,
+    balls,
+    chatMessages,
+    leaderboard,
+    connectionState,
+    loading,
+    error,
+  } = useMatchSocket(matchId)
+
+  // Restore user session from saved JWT on load
+  useEffect(() => {
+    if (!token) return undefined
+    let active = true
+    api
+      .me(token)
+      .then((data) => {
+        if (active) setUser(data.user)
+      })
+      .catch(() => {
+        if (active) {
+          window.localStorage.removeItem(TOKEN_KEY)
+          setToken('')
+          setUser(null)
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [token])
+
+  const handleAuth = (newToken, newUser) => {
+    window.localStorage.setItem(TOKEN_KEY, newToken)
+    setToken(newToken)
+    setUser(newUser)
+  }
+
+  const handleLogout = () => {
+    window.localStorage.removeItem(TOKEN_KEY)
+    setToken('')
+    setUser(null)
+  }
+
+  const handleSimulate = async () => {
+    if (!token || simulating) return
+    setSimulating(true)
+    setSimError(null)
+    try {
+      await api.simulateBall(matchId, token)
+    } catch (err) {
+      setSimError(err.message || 'Failed to simulate ball')
+    } finally {
+      setSimulating(false)
+    }
+  }
+
+  const handleTabKeyDown = (e, idx) => {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      setActiveTab(TABS[(idx + 1) % TABS.length].id)
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      setActiveTab(TABS[(idx - 1 + TABS.length) % TABS.length].id)
+    }
+  }
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <div className="app-shell">
+      <a href="#main-content" className="skip-link">
+        Skip to match content
+      </a>
 
-      <div className="ticks"></div>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand">
+            <div className="brand-mark" aria-hidden="true">
+              KB
+            </div>
+            <div>
+              <div className="brand-name">Krikbuzz Live</div>
+              <div className="brand-sub">Realtime Match Centre</div>
+            </div>
+          </div>
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
+          <div className="header-actions">
+            {user ? (
+              <>
+                <div className="user-pill">
+                  <span className="user-avatar" aria-hidden="true">
+                    {(user.name || '?')[0].toUpperCase()}
+                  </span>
+                  <span className="user-name-text">{user.name}</span>
+                  {user.role === 'admin' && <span className="role-badge">Admin</span>}
+                </div>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={handleLogout}>
+                  Log out
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setAuthModal({ open: true, mode: 'login' })}
+                >
+                  Log in
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setAuthModal({ open: true, mode: 'signup' })}
+                >
+                  Sign up
+                </button>
+              </>
+            )}
+          </div>
         </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+      </header>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+      <main id="main-content" className="main-content">
+        {error && (
+          <div className="alert error" role="alert">
+            {error} — make sure the backend server is running on port 4000.
+          </div>
+        )}
+
+        {simError && (
+          <div className="alert error" role="alert">
+            {simError}
+          </div>
+        )}
+
+        <Scoreboard
+          match={match}
+          scoreboard={scoreboard}
+          balls={balls}
+          connectionState={connectionState}
+          isAdmin={user?.role === 'admin'}
+          onSimulate={handleSimulate}
+          simulating={simulating}
+        />
+
+        <div className="tabs-bar" role="tablist" aria-label="Match centre sections">
+          {TABS.map((tab, idx) => (
+            <button
+              key={tab.id}
+              id={`tab-${tab.id}`}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              aria-controls={`panel-${tab.id}`}
+              tabIndex={activeTab === tab.id ? 0 : -1}
+              className="tab-btn"
+              onClick={() => setActiveTab(tab.id)}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {loading ? (
+          <div className="card" aria-busy="true" aria-label="Loading match centre">
+            <div className="skeleton" style={{ marginBottom: 10 }} />
+            <div className="skeleton" style={{ marginBottom: 10 }} />
+            <div className="skeleton" />
+          </div>
+        ) : (
+          <>
+            <section
+              id="panel-feed"
+              role="tabpanel"
+              aria-labelledby="tab-feed"
+              hidden={activeTab !== 'feed'}
+            >
+              {activeTab === 'feed' && <BallFeed balls={balls} scoreboard={scoreboard} />}
+            </section>
+
+            <section
+              id="panel-predict"
+              role="tabpanel"
+              aria-labelledby="tab-predict"
+              hidden={activeTab !== 'predict'}
+            >
+              {activeTab === 'predict' && (
+                <PredictionsPanel
+                  matchId={matchId}
+                  match={match}
+                  scoreboard={scoreboard}
+                  leaderboard={leaderboard}
+                  token={token}
+                  user={user}
+                  onRequireAuth={() => setAuthModal({ open: true, mode: 'login' })}
+                />
+              )}
+            </section>
+
+            <section
+              id="panel-chat"
+              role="tabpanel"
+              aria-labelledby="tab-chat"
+              hidden={activeTab !== 'chat'}
+            >
+              {activeTab === 'chat' && (
+                <ChatPanel
+                  matchId={matchId}
+                  messages={chatMessages}
+                  token={token}
+                  user={user}
+                  onRequireAuth={() => setAuthModal({ open: true, mode: 'login' })}
+                />
+              )}
+            </section>
+
+            <section
+              id="panel-ask"
+              role="tabpanel"
+              aria-labelledby="tab-ask"
+              hidden={activeTab !== 'ask'}
+            >
+              {activeTab === 'ask' && <AskPanel matchId={matchId} />}
+            </section>
+          </>
+        )}
+      </main>
+
+      <footer className="footer">
+        Krikbuzz Live · Real-time cricket match centre with AI commentary, predictions &amp; grounded Q&amp;A
+      </footer>
+
+      <AuthModal
+        key={`${authModal.open}-${authModal.mode}`}
+        open={authModal.open}
+        initialMode={authModal.mode}
+        onClose={() => setAuthModal((prev) => ({ ...prev, open: false }))}
+        onAuth={handleAuth}
+      />
+    </div>
   )
 }
-
-export default App

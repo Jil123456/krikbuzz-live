@@ -1,0 +1,172 @@
+import { useEffect, useRef, useState } from 'react'
+import { api, buildWsUrl } from '../api'
+
+const MAX_BALLS_KEPT = 240
+const MAX_CHAT_KEPT = 100
+
+/**
+ * Manages REST hydration + WebSocket realtime stream with automatic
+ * exponential-backoff reconnect and lossless `?since=<lastSeq>` replay.
+ */
+export function useMatchSocket(matchId) {
+  const [match, setMatch] = useState(null)
+  const [scoreboard, setScoreboard] = useState(null)
+  const [balls, setBalls] = useState([])
+  const [chatMessages, setChatMessages] = useState([])
+  const [leaderboard, setLeaderboard] = useState([])
+  const [connectionState, setConnectionState] = useState('connecting') // 'connecting' | 'live' | 'reconnecting' | 'offline'
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+
+  const lastSeqRef = useRef(0)
+  const wsRef = useRef(null)
+  const reconnectTimerRef = useRef(null)
+  const retryCountRef = useRef(0)
+  const cancelledRef = useRef(false)
+
+  useEffect(() => {
+    if (!matchId) return undefined
+
+    cancelledRef.current = false
+    lastSeqRef.current = 0
+    retryCountRef.current = 0
+
+    const connectWs = () => {
+      if (cancelledRef.current) return
+      const since = lastSeqRef.current
+      const ws = new WebSocket(buildWsUrl(matchId, since))
+      wsRef.current = ws
+
+      ws.addEventListener('open', () => {
+        if (cancelledRef.current) {
+          ws.close()
+          return
+        }
+        retryCountRef.current = 0
+        setConnectionState('live')
+      })
+
+      ws.addEventListener('message', (event) => {
+        if (cancelledRef.current) return
+        let msg
+        try {
+          msg = JSON.parse(event.data)
+        } catch {
+          return
+        }
+
+        if (msg.type === 'snapshot') {
+          if (msg.match) setMatch(msg.match)
+          if (msg.scoreboard) {
+            setScoreboard(msg.scoreboard)
+            if (typeof msg.scoreboard.lastSeq === 'number') {
+              lastSeqRef.current = Math.max(lastSeqRef.current, msg.scoreboard.lastSeq)
+            }
+          }
+          return
+        }
+
+        if (msg.type === 'ball') {
+          const seq = Number(msg.seq)
+          if (seq > lastSeqRef.current) lastSeqRef.current = seq
+          if (msg.scoreboard) setScoreboard(msg.scoreboard)
+
+          setBalls((prev) => {
+            if (prev.some((b) => b.seq === seq)) return prev
+            const next = [...prev, msg]
+            next.sort((a, b) => a.seq - b.seq)
+            return next.length > MAX_BALLS_KEPT ? next.slice(-MAX_BALLS_KEPT) : next
+          })
+          return
+        }
+
+        if (msg.type === 'commentary') {
+          setBalls((prev) =>
+            prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: msg.commentary } : b))
+          )
+          return
+        }
+
+        if (msg.type === 'chat' && msg.message) {
+          setChatMessages((prev) => {
+            if (prev.some((m) => m.id === msg.message.id)) return prev
+            const next = [...prev, msg.message]
+            return next.length > MAX_CHAT_KEPT ? next.slice(-MAX_CHAT_KEPT) : next
+          })
+          return
+        }
+
+        if (msg.type === 'leaderboard' && Array.isArray(msg.leaderboard)) {
+          setLeaderboard(msg.leaderboard)
+        }
+      })
+
+      ws.addEventListener('close', () => {
+        if (cancelledRef.current) return
+        const attempt = retryCountRef.current + 1
+        retryCountRef.current = attempt
+        setConnectionState(attempt > 5 ? 'offline' : 'reconnecting')
+        const delay = Math.min(10_000, 1000 * 2 ** Math.min(attempt - 1, 4))
+        reconnectTimerRef.current = window.setTimeout(connectWs, delay)
+      })
+
+      ws.addEventListener('error', () => {
+        // close event handles reconnect
+      })
+    }
+
+    const hydrate = async () => {
+      try {
+        const [matchData, ballsData, chatData, lbData] = await Promise.all([
+          api.getMatch(matchId),
+          api.getBalls(matchId, 0),
+          api.getChat(matchId, 50),
+          api.getLeaderboard(matchId),
+        ])
+        if (cancelledRef.current) return
+
+        setMatch(matchData.match)
+        setScoreboard(matchData.scoreboard)
+        const hydratedBalls = Array.isArray(ballsData.balls) ? ballsData.balls : []
+        const latestSeq = hydratedBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
+        lastSeqRef.current = Math.max(lastSeqRef.current, latestSeq, Number(matchData.scoreboard?.lastSeq || 0))
+        setBalls(hydratedBalls.slice(-MAX_BALLS_KEPT))
+        setChatMessages(Array.isArray(chatData.messages) ? chatData.messages : [])
+        setLeaderboard(Array.isArray(lbData.leaderboard) ? lbData.leaderboard : [])
+        setLoading(false)
+        connectWs()
+      } catch (err) {
+        if (cancelledRef.current) return
+        setError(err.message || 'Failed to load match data')
+        setLoading(false)
+        setConnectionState('offline')
+      }
+    }
+
+    hydrate()
+
+    return () => {
+      cancelledRef.current = true
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current)
+        reconnectTimerRef.current = null
+      }
+      if (wsRef.current) {
+        wsRef.current.close()
+        wsRef.current = null
+      }
+    }
+  }, [matchId])
+
+  return {
+    match,
+    scoreboard,
+    balls,
+    chatMessages,
+    leaderboard,
+    setLeaderboard,
+    connectionState,
+    loading,
+    error,
+  }
+}
