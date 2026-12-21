@@ -2,7 +2,8 @@
 
 A real-time cricket match centre with a live scoreboard, ball-by-ball feed with reconnect replay, over predictions and live leaderboard, moderated fan chat, non-blocking AI commentary, and grounded **"Ask the match"** Q&A.
 
-- **Live URL:** *(add deployed HTTPS URL here once deployed)*
+- **Live App (Frontend):** [https://krikbuzz-live-one.vercel.app/](https://krikbuzz-live-one.vercel.app/)
+- **Live API (Backend):** [https://krikbuzz-live-2tr7.onrender.com](https://krikbuzz-live-2tr7.onrender.com) (`GET /api/health`)
 - **Demo admin login:** *(set `ADMIN_EMAIL` / `ADMIN_PASSWORD` in your host env and run `npm run seed:admin`; never commit real passwords here)*
 
 ## Stack
