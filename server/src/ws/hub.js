@@ -58,6 +58,20 @@ function broadcastBall(matchId, ballMessage) {
   }
 }
 
+/**
+ * Broadcasts a non-ball realtime event (e.g. leaderboard update, chat, summary)
+ * to all open WebSocket clients subscribed to matchId.
+ */
+function broadcastEvent(matchId, eventMessage) {
+  const room = rooms.get(matchId);
+  if (!room || room.size === 0) return;
+
+  const payload = JSON.stringify(eventMessage);
+  for (const ws of room) {
+    safeSend(ws, payload);
+  }
+}
+
 function getClientCount(matchId) {
   const room = rooms.get(matchId);
   return room ? room.size : 0;
@@ -205,5 +219,6 @@ module.exports = {
   attachWsHub,
   closeWsHub,
   broadcastBall,
+  broadcastEvent,
   getClientCount,
 };

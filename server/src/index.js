@@ -6,6 +6,7 @@ const express = require('express');
 const cors = require('cors');
 const authRouter = require('./routes/auth');
 const matchesRouter = require('./routes/matches');
+const predictionsRouter = require('./routes/predictions');
 const { attachWsHub, closeWsHub } = require('./ws/hub');
 const { startDemoSimulator, stopDemoSimulator } = require('./services/ballSimulator');
 const { pool } = require('./db');
@@ -22,6 +23,7 @@ app.get('/api/health', (req, res) => {
 
 app.use('/api/auth', authRouter);
 app.use('/api/matches', matchesRouter);
+app.use('/api/matches/:id', predictionsRouter);
 
 app.use((err, req, res, _next) => {
   if (err && err.type === 'entity.parse.failed') {

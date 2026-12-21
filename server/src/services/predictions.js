@@ -1,0 +1,102 @@
+const { query } = require('../db');
+
+const BUCKETS = ['0-5', '6-10', '11+'];
+
+function isValidBucket(bucket) {
+  return typeof bucket === 'string' && BUCKETS.includes(bucket);
+}
+
+function runsToBucket(runs) {
+  const n = Number(runs);
+  if (n <= 5) return '0-5';
+  if (n <= 10) return '6-10';
+  return '11+';
+}
+
+/**
+ * Scores a prediction against actual runs in an over:
+ * - 10 points for exact bucket match
+ * - 3 points for adjacent ("next") bucket
+ * - 0 points otherwise
+ */
+function scorePrediction(predictedBucket, actualRuns) {
+  const predIdx = BUCKETS.indexOf(predictedBucket);
+  if (predIdx === -1) return 0;
+  const actualIdx = BUCKETS.indexOf(runsToBucket(actualRuns));
+  const diff = Math.abs(predIdx - actualIdx);
+  if (diff === 0) return 10;
+  if (diff === 1) return 3;
+  return 0;
+}
+
+/**
+ * Scores all unscored predictions for a completed over inside the caller's DB transaction.
+ * Returns { scoredCount, actualRuns, actualBucket }.
+ */
+async function scoreOverPredictions(client, matchId, innings, overNum, actualRuns) {
+  const actualBucket = runsToBucket(actualRuns);
+
+  const res = await client.query(
+    `UPDATE predictions
+     SET points_awarded = CASE
+       WHEN bucket = $4 THEN 10
+       WHEN ($4 = '0-5' AND bucket = '6-10')
+         OR ($4 = '6-10' AND bucket IN ('0-5', '11+'))
+         OR ($4 = '11+' AND bucket = '6-10') THEN 3
+       ELSE 0
+     END
+     WHERE match_id = $1
+       AND innings = $2
+       AND over_num = $3
+       AND points_awarded IS NULL`,
+    [matchId, innings, overNum, actualBucket]
+  );
+
+  return {
+    scoredCount: res.rowCount,
+    actualRuns: Number(actualRuns),
+    actualBucket,
+  };
+}
+
+/**
+ * Returns ranked leaderboard rows for a match.
+ */
+async function getLeaderboard(matchId) {
+  const result = await query(
+    `SELECT
+       u.id AS user_id,
+       u.name,
+       COALESCE(SUM(p.points_awarded), 0)::INT AS total_points,
+       COUNT(p.id)::INT AS predictions_count,
+       COUNT(p.points_awarded)::INT AS scored_count,
+       COUNT(*) FILTER (WHERE p.points_awarded = 10)::INT AS exact_hits,
+       COUNT(*) FILTER (WHERE p.points_awarded = 3)::INT AS adjacent_hits
+     FROM predictions p
+     JOIN users u ON u.id = p.user_id
+     WHERE p.match_id = $1
+     GROUP BY u.id, u.name
+     ORDER BY total_points DESC, exact_hits DESC, scored_count DESC, u.name ASC`,
+    [matchId]
+  );
+
+  return result.rows.map((row, idx) => ({
+    rank: idx + 1,
+    userId: Number(row.user_id),
+    name: row.name,
+    totalPoints: Number(row.total_points),
+    predictionsCount: Number(row.predictions_count),
+    scoredCount: Number(row.scored_count),
+    exactHits: Number(row.exact_hits),
+    adjacentHits: Number(row.adjacent_hits),
+  }));
+}
+
+module.exports = {
+  BUCKETS,
+  isValidBucket,
+  runsToBucket,
+  scorePrediction,
+  scoreOverPredictions,
+  getLeaderboard,
+};

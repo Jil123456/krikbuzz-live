@@ -1,6 +1,7 @@
 const { pool } = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
-const { broadcastBall } = require('../ws/hub');
+const { scoreOverPredictions, getLeaderboard } = require('./predictions');
+const { broadcastBall, broadcastEvent } = require('../ws/hub');
 
 const TEAM_LINEUPS = {
   IND: {
@@ -239,9 +240,11 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       let nextInnings = currentInnings;
       let nextBatting = battingTeam;
       let nextBowling = bowlingTeam;
+      let inningsEnded = false;
 
       if (currentInnings === 1) {
         if (innWicketsAfter >= MAX_WICKETS || innLegalAfter >= oversLimit * 6) {
+          inningsEnded = true;
           nextInnings = 2;
           nextBatting = match.team_b;
           nextBowling = match.team_a;
@@ -252,8 +255,30 @@ async function recordNextBall(matchId, { loop = false } = {}) {
           .reduce((sum, b) => sum + Number(b.total_runs), 0);
         const chased = innRunsAfter > inn1Runs;
         if (chased || innWicketsAfter >= MAX_WICKETS || innLegalAfter >= oversLimit * 6) {
+          inningsEnded = true;
           nextStatus = 'completed';
         }
+      }
+
+      // Score predictions once an over finishes (6 legal balls or innings ended early).
+      const legalInOverAfter = innBallsAfter.filter(
+        (b) => Number(b.over_num) === overNum && b.is_legal
+      ).length;
+      const overCompleted =
+        (outcome.isLegal && legalInOverAfter >= 6) || inningsEnded;
+
+      let scoringSummary = null;
+      if (overCompleted) {
+        const overRuns = innBallsAfter
+          .filter((b) => Number(b.over_num) === overNum)
+          .reduce((sum, b) => sum + Number(b.total_runs), 0);
+        scoringSummary = await scoreOverPredictions(
+          client,
+          matchId,
+          currentInnings,
+          overNum,
+          overRuns
+        );
       }
 
       const updatedMatchRes = await client.query(
@@ -275,6 +300,24 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       };
 
       broadcastBall(matchId, ballMessage);
+
+      if (scoringSummary && scoringSummary.scoredCount > 0) {
+        getLeaderboard(matchId)
+          .then((leaderboard) => {
+            broadcastEvent(matchId, {
+              type: 'leaderboard',
+              matchId,
+              innings: currentInnings,
+              over: overNum,
+              actualRuns: scoringSummary.actualRuns,
+              actualBucket: scoringSummary.actualBucket,
+              leaderboard,
+            });
+          })
+          .catch((err) => {
+            console.error('Leaderboard broadcast error:', err.message);
+          });
+      }
 
       return {
         ball: ballMessage,
