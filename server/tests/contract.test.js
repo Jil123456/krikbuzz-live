@@ -1,7 +1,21 @@
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const WebSocket = require('ws');
+const dotenv = require('dotenv');
+
+// Load server/.env without overriding explicitly supplied env vars (like TEST_DATABASE_URL).
+dotenv.config({ path: path.resolve(__dirname, '../.env') });
+if (process.env.TEST_DATABASE_URL) {
+  process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+}
+const targetDbUrl = process.env.DATABASE_URL || '';
+const skipReason = !targetDbUrl
+  ? 'TEST_DATABASE_URL / DATABASE_URL is not set'
+  : (!process.env.TEST_DATABASE_URL && targetDbUrl.includes('supabase.co') && process.env.ALLOW_PROD_TEST !== 'true')
+    ? 'Refusing to run contract test against Supabase production DATABASE_URL; set TEST_DATABASE_URL to a local/test Postgres DB'
+    : false;
 
 const app = require('../src/index');
 const { pool, query } = require('../src/db');
@@ -30,7 +44,7 @@ function openClient(url) {
   });
 }
 
-test('full API and WebSocket contract against Postgres', async () => {
+test('full API and WebSocket contract against Postgres', { skip: skipReason }, async () => {
   const ts = Date.now();
   const matchId = `contract-${ts}`;
   const createdUserIds = [];
@@ -48,7 +62,10 @@ test('full API and WebSocket contract against Postgres', async () => {
   loginRateLimiter.reset();
   // Use deterministic grounded AI inside contract tests so repeated runs never hit LLM 429s.
   const savedLlmKey = process.env.LLM_API_KEY;
+  const savedAdminEmail = process.env.ADMIN_EMAIL;
   delete process.env.LLM_API_KEY;
+  const fanEmail = `contract-fan-${ts}@example.com`;
+  process.env.ADMIN_EMAIL = fanEmail;
 
   try {
     // Health & helmet security headers
@@ -58,8 +75,7 @@ test('full API and WebSocket contract against Postgres', async () => {
     assert.equal(res.headers.get('x-powered-by'), null);
     assert.deepEqual(await res.json(), { status: 'ok' });
 
-    // Auth signup (attempt role spoofing) & login
-    const fanEmail = `contract-fan-${ts}@example.com`;
+    // Auth signup (attempt role spoofing + ADMIN_EMAIL match must still create role 'fan') & login
     res = await fetch(`${base}/api/auth/signup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -98,6 +114,14 @@ test('full API and WebSocket contract against Postgres', async () => {
     });
     assert.equal(res.status, 403);
 
+    // Future over 2 must be rejected before over 1 is bowled (only next over allowed)
+    res = await fetch(`${base}/api/matches/${matchId}/predictions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 2, bucket: '6-10' }),
+    });
+    assert.equal(res.status, 409);
+
     // Predictions before over 1 starts
     res = await fetch(`${base}/api/matches/${matchId}/predictions`, {
       method: 'POST',
@@ -105,6 +129,8 @@ test('full API and WebSocket contract against Postgres', async () => {
       body: JSON.stringify({ innings: 1, over: 1, bucket: '6-10' }),
     });
     assert.equal(res.status, 201);
+    const pred1 = await res.json();
+    assert.equal(pred1.prediction.cycle, 0);
 
     // Double prediction blocked
     res = await fetch(`${base}/api/matches/${matchId}/predictions`, {
@@ -149,7 +175,14 @@ test('full API and WebSocket contract against Postgres', async () => {
     }
     assert.ok(maxLatencyMs < 1000, `fan-out latency ${maxLatencyMs}ms exceeded 1s`);
 
-    // Reconnect replay: must receive every ball from seq 2..lastSeq in strict order
+    // Reconnect replay: missing since sends snapshot only (no historical balls)
+    const noSinceClient = await openClient(`${wsBase}?matchId=${matchId}`);
+    clients.push(noSinceClient);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(noSinceClient.events.filter((e) => e.type === 'snapshot').length, 1);
+    assert.equal(noSinceClient.balls.length, 0);
+
+    // Reconnect replay: explicit since=1 must receive every ball from seq 2..lastSeq in strict order
     const reconnecting = await openClient(`${wsBase}?matchId=${matchId}&since=1`);
     clients.push(reconnecting);
     const replayDeadline = Date.now() + 2000;
@@ -179,6 +212,37 @@ test('full API and WebSocket contract against Postgres', async () => {
       body: JSON.stringify({ innings: 1, over: 1, bucket: '0-5' }),
     });
     assert.equal(res.status, 409);
+
+    // Cycle isolation: GET /predictions/me returns current cycle only; completed match allows next loop 1.1
+    res = await fetch(`${base}/api/matches/${matchId}/predictions/me`, {
+      headers: { Authorization: `Bearer ${fanToken}` },
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).predictions.length, 1);
+
+    await query(`UPDATE matches SET status = 'completed' WHERE id = $1`, [matchId]);
+    res = await fetch(`${base}/api/matches/${matchId}/predictions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 1, bucket: '11+' }),
+    });
+    assert.equal(res.status, 201);
+    const nextCyclePred = await res.json();
+    assert.equal(nextCyclePred.prediction.cycle, lastSim.ball.seq);
+
+    res = await fetch(`${base}/api/matches/${matchId}/predictions/me`, {
+      headers: { Authorization: `Bearer ${fanToken}` },
+    });
+    assert.equal(res.status, 200);
+    const meNextCycle = (await res.json()).predictions;
+    assert.equal(meNextCycle.length, 1);
+    assert.equal(meNextCycle[0].cycle, lastSim.ball.seq);
+
+    // Leaderboard remains cumulative across cycles
+    res = await fetch(`${base}/api/matches/${matchId}/leaderboard`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).leaderboard[0].totalPoints, scorePrediction('6-10', over1Runs));
+    await query(`UPDATE matches SET status = 'live' WHERE id = $1`, [matchId]);
 
     // Chat moderation (422) & rate limit (429)
     res = await fetch(`${base}/api/matches/${matchId}/chat`, {
@@ -258,6 +322,8 @@ test('full API and WebSocket contract against Postgres', async () => {
     assert.equal(res.status, 429);
   } finally {
     if (savedLlmKey !== undefined) process.env.LLM_API_KEY = savedLlmKey;
+    if (savedAdminEmail !== undefined) process.env.ADMIN_EMAIL = savedAdminEmail;
+    else delete process.env.ADMIN_EMAIL;
     for (const c of clients) c.ws.close();
     closeWsHub();
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

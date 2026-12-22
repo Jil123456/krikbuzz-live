@@ -28,8 +28,9 @@ Ball Simulator (demo, every 2.5s) ──────────┼─► Postgr
 Copy `server/.env.example` to `server/.env` and fill in:
 - `DATABASE_URL` — PostgreSQL connection string (e.g. Supabase, Neon, or local Postgres)
 - `JWT_SECRET` — random secret used to sign Bearer JWTs
-- `ADMIN_EMAIL` *(optional)* — email that receives the `admin` role on signup
+- `ADMIN_EMAIL` / `ADMIN_PASSWORD` *(optional)* — used **only** by `npm run seed:admin` to create the admin account (`POST /api/auth/signup` always creates role `fan`)
 - `LLM_API_KEY` *(optional)* — Gemini (`AIza...`), Groq (`gsk_...`), OpenRouter (`sk-or-...`), or OpenAI (`sk-...`). If omitted, the server uses deterministic grounded fallbacks.
+- `MODERATION_LLM_API_KEY` *(optional)* — dedicated LLM key for chat moderation with its own rate-limit cooldown (falls back to `LLM_API_KEY`). Optional overrides: `MODERATION_LLM_PROVIDER`, `MODERATION_LLM_MODEL`, `MODERATION_LLM_BASE_URL`.
 - `PORT` *(optional)* — defaults to `4000`
 - `SIM_INTERVAL_MS` *(optional)* — demo ball interval in ms (defaults to `2500`)
 - `DISABLE_SIMULATOR` *(optional)* — set to `true` to disable the background demo loop
@@ -72,20 +73,20 @@ The client automatically switches to `wss://` when served over `https://`. *(If 
 | Endpoint | Auth | Purpose |
 | --- | --- | --- |
 | `GET /api/health` | Public | Returns `{ "status": "ok" }` |
-| `POST /api/auth/signup` | Public | `{ email, password, name }` → `201` `{ token, user }` (server assigns `fan` or `admin`; rate-limited `10/min` per IP) |
+| `POST /api/auth/signup` | Public | `{ email, password, name }` → `201` `{ token, user }` (always assigns role `fan`; rate-limited `10/min` per IP) |
 | `POST /api/auth/login` | Public | `{ email, password }` → `200` `{ token, user }` (rate-limited `15/min` per IP) |
 | `GET /api/auth/me` | Bearer | Current user profile |
 | `GET /api/matches` | Public | List matches with computed live scoreboards |
 | `GET /api/matches/:id` | Public | Single match and full scoreboard |
 | `GET /api/matches/:id/balls?since=<seq>` | Public | All deliveries with `seq > since`, ascending |
 | `POST /api/matches/:id/simulate` | Admin | Records and broadcasts one delivery (`403` for `fan`) |
-| `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`). Locked once over starts (`409`); one per fan per over (`409`) |
-| `GET /api/matches/:id/predictions/me` | Bearer | Caller's predictions & awarded points |
-| `GET /api/matches/:id/leaderboard` | Public | Ranked fan scores (`10` exact, `3` adjacent, `0` miss) |
+| `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`). Accepts **only the next over** (final over of innings 1 → innings 2 over 1; completed match → next loop innings 1 over 1), checked atomically with `FOR UPDATE`; scoped by match `cycle` (`cycle_start_seq`); one per fan per cycle/innings/over (`409`) |
+| `GET /api/matches/:id/predictions/me` | Bearer | Caller's predictions & awarded points for the active cycle (or upcoming loop cycle when `completed`) |
+| `GET /api/matches/:id/leaderboard` | Public | Cumulative ranked fan scores across cycles (`10` exact, `3` adjacent, `0` miss) |
 | `GET /api/matches/:id/chat?limit=50` | Public | Recent fan chat history |
-| `POST /api/matches/:id/chat` | Bearer | Rate-limited (`5 / 10s` → `429`), AI-moderated (`422` on abuse, never stored), broadcast live |
-| `POST /api/matches/:id/ask` | Public | Grounded Q&A `{ question }` → `{ answer, source }` (rate-limited `10/min` per IP) |
-| `WS /ws?matchId=<id>&since=<seq>` | Public | Live `ball`, `commentary`, `chat`, `leaderboard`, `summary`, and `snapshot` messages |
+| `POST /api/matches/:id/chat` | Bearer | Rate-limited (`5 / 10s` → `429`), AI-moderated with an isolated cooldown & optional `MODERATION_LLM_API_KEY` (`422` on abuse, never stored), broadcast live |
+| `POST /api/matches/:id/ask` | Public | Grounded Q&A `{ question }` → `{ answer, source }` (resolves player aliases/surnames & team lineups, computes answer in code first, only keeps LLM rephrasing if all names/numbers match; rate-limited `10/min` per IP) |
+| `WS /ws?matchId=<id>&since=<seq>` | Public | Live `ball`, `commentary`, `chat`, `leaderboard`, `summary`, and `snapshot` messages. Omitting `since` sends snapshot + live balls only; passing `since` (including `0`) replays every ball with `seq > since` in order with no duplicates. |
 
 ## Tests & build
 ```powershell
@@ -93,8 +94,12 @@ The client automatically switches to `wss://` when served over `https://`. *(If 
 cd server
 npm test
 
-# Full integration & contract test against Postgres (includes 50 concurrent WS clients + replay)
+# Full integration & contract test against a LOCAL/TEST Postgres DB (guarded against prod Supabase)
+# Set TEST_DATABASE_URL first, e.g.: $env:TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/krikbuzz_test"
 npm run test:contract
+
+# 50-client WebSocket load, ordering & latency test
+node scripts/loadTestWs.js --url=ws://localhost:4000/ws --matchId=demo --clients=50 --balls=5
 
 # Frontend lint & production build
 cd ../client
@@ -112,10 +117,10 @@ npm run build
 5. The `demo` match uses `cycle_start_seq` to loop innings forever **without ever resetting `seq`**, so old cursors always stay valid.
 
 ### 2. How do you stop the AI from inventing stats?
-1. `buildMatchFacts` computes all exact stats (runs, wickets, overs, run rate, extras breakdown, batter/bowler tables, over totals, last ball) directly from stored Postgres `balls`.
+1. `buildMatchFacts` computes all exact stats (runs, wickets, overs, run rate, extras breakdown, batter/bowler tables across the cycle, team lineups, over totals, last ball) directly from stored Postgres `balls`.
 2. Out-of-scope questions (weather, toss, crowd, stadium, player career/age, future predictions) are refused before any LLM call.
-3. When `LLM_API_KEY` is configured, the LLM receives only the structured `MATCH_DATA` JSON with a strict grounding prompt.
-4. A post-generation check (`hasOnlyGroundedNumbers`) rejects any LLM response containing a number not present in `MATCH_DATA` and falls back to the verified deterministic answer engine.
+3. Player full names, first names, and surnames (e.g. "Virat", "Virat Kohli", "Kohli") resolve to stored names (`V. Kohli`), and "Is X playing?" checks the full team lineup even if the player has not batted or bowled yet.
+4. `askTheMatch` computes the factual answer in code first. When `LLM_API_KEY` is configured, the LLM is only allowed to rephrase that computed answer, and `preservesNamesAndNumbers` rejects any rephrasing that changes a name or number (falling back to the code answer).
 
 ### 3. What breaks first at 100,000 fans?
 - **Single-process WebSocket fan-out & memory:** One Node instance holds all TCP sockets and broadcasts sequentially. Solution: run multiple WS hub instances behind a load balancer connected via **Redis pub/sub** (G1).
