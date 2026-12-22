@@ -30,23 +30,75 @@ function getAllowedTarget(match, scoreboard) {
   return null
 }
 
-export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, token, user, onRequireAuth }) {
+function getOverStatusText(match, scoreboard) {
+  const oversLimit = match?.oversLimit || scoreboard?.oversLimit || 20
+  const currentInnings = scoreboard?.innings || match?.currentInnings || 1
+
+  if (match?.status === 'completed') {
+    return 'Over 1 starts next'
+  }
+
+  const breakdown = Array.isArray(scoreboard?.overBreakdown) ? scoreboard.overBreakdown : []
+  if (breakdown.length === 0) {
+    return 'Over 1 starts next'
+  }
+
+  const lastOver = breakdown.reduce(
+    (best, ov) => ((Number(ov.over) || 0) > (Number(best.over) || 0) ? ov : best),
+    breakdown[0]
+  )
+  const lastOverNum = Number(lastOver?.over) || 0
+  const legalInLastOver = Number(lastOver?.legalBalls) || 0
+
+  if (lastOverNum <= 0) {
+    return 'Over 1 starts next'
+  }
+  if (legalInLastOver < 6) {
+    return `Over ${lastOverNum} in progress`
+  }
+  if (lastOverNum < oversLimit) {
+    return `Over ${lastOverNum + 1} starts next`
+  }
+  if (currentInnings === 1) {
+    return 'Over 1 starts next'
+  }
+  return 'Final over complete'
+}
+
+export function PredictionsPanel({
+  matchId,
+  match,
+  scoreboard,
+  leaderboard,
+  previousLeaderboard = [],
+  previousCycle = null,
+  cycleResetVersion = 0,
+  token,
+  user,
+  onRequireAuth,
+}) {
   const [selectedBucket, setSelectedBucket] = useState('6-10')
-  const [myPredictions, setMyPredictions] = useState([])
+  const [myPredictionsState, setMyPredictionsState] = useState({ key: '', items: [] })
+  const [boardView, setBoardView] = useState('current') // 'current' | 'previous'
   const [submitting, setSubmitting] = useState(false)
-  const [feedback, setFeedback] = useState(null)
+  const [feedbackState, setFeedbackState] = useState({ key: '', value: null })
 
   const allowed = getAllowedTarget(match, scoreboard)
+  const overStatusText = getOverStatusText(match, scoreboard)
+  const cycleKey = `${match?.cycleStartSeq ?? 0}-${match?.status === 'completed' ? 'completed' : 'live'}-${cycleResetVersion}`
 
   const refreshMine = useCallback(async () => {
     if (!token) return
     try {
       const data = await api.getMyPredictions(matchId, token)
-      setMyPredictions(Array.isArray(data.predictions) ? data.predictions : [])
+      setMyPredictionsState({
+        key: cycleKey,
+        items: Array.isArray(data.predictions) ? data.predictions : [],
+      })
     } catch {
       // keep existing list
     }
-  }, [matchId, token])
+  }, [matchId, token, cycleKey])
 
   useEffect(() => {
     if (!token) return undefined
@@ -54,15 +106,21 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
     api
       .getMyPredictions(matchId, token)
       .then((data) => {
-        if (active) setMyPredictions(Array.isArray(data.predictions) ? data.predictions : [])
+        if (active) {
+          setMyPredictionsState({
+            key: cycleKey,
+            items: Array.isArray(data.predictions) ? data.predictions : [],
+          })
+        }
       })
       .catch(() => {})
     return () => {
       active = false
     }
-  }, [matchId, token, leaderboard, match?.status, match?.cycleStartSeq])
+  }, [matchId, token, leaderboard, cycleKey])
 
-  const visiblePredictions = token ? myPredictions : []
+  const visiblePredictions = token && myPredictionsState.key === cycleKey ? myPredictionsState.items : []
+  const feedback = feedbackState.key === cycleKey ? feedbackState.value : null
   const alreadyPredicted = allowed
     ? visiblePredictions.some((p) => p.innings === allowed.innings && p.over === allowed.over)
     : false
@@ -76,25 +134,34 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
     if (!allowed) return
 
     setSubmitting(true)
-    setFeedback(null)
+    setFeedbackState({ key: cycleKey, value: null })
     try {
       await api.submitPrediction(
         matchId,
         { innings: allowed.innings, over: allowed.over, bucket: selectedBucket },
         token
       )
-      setFeedback({
-        type: 'success',
-        text: `Locked in "${selectedBucket}" for ${allowed.label}!`,
+      setFeedbackState({
+        key: cycleKey,
+        value: {
+          type: 'success',
+          text: `Locked in "${selectedBucket}" for ${allowed.label}!`,
+        },
       })
       await refreshMine()
     } catch (err) {
-      setFeedback({ type: 'error', text: err.message || 'Could not submit prediction' })
+      setFeedbackState({
+        key: cycleKey,
+        value: { type: 'error', text: err.message || 'Could not submit prediction' },
+      })
       await refreshMine()
     } finally {
       setSubmitting(false)
     }
   }
+
+  const showingPrevious = boardView === 'previous'
+  const activeBoard = showingPrevious ? previousLeaderboard : leaderboard
 
   return (
     <div className="grid-2">
@@ -113,6 +180,9 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
         )}
 
         <form onSubmit={handleSubmit}>
+          <div className="panel-sub" style={{ marginBottom: 6 }} aria-live="polite">
+            {overStatusText}
+          </div>
           <div className="field-row">
             <span className="panel-sub">Open window</span>
             <strong>{allowed ? allowed.label : 'Closed (final over of match)'}</strong>
@@ -200,15 +270,45 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
       </div>
 
       <div className="card">
-        <div className="panel-heading">
+        <div className="panel-heading" style={{ alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
           <div>
-            <h2>Live leaderboard</h2>
-            <p className="panel-sub">Cumulative across cycles · Updates after every over</p>
+            <h2>{showingPrevious ? 'Previous match' : 'Live leaderboard'}</h2>
+            <p className="panel-sub">
+              {showingPrevious
+                ? previousCycle !== null
+                  ? `Final standings from previous match (cycle #${previousCycle})`
+                  : 'Final standings from the previous match'
+                : 'Current match · Updates after every over'}
+            </p>
+          </div>
+          <div role="tablist" aria-label="Leaderboard view" style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!showingPrevious}
+              className={`btn btn-sm ${!showingPrevious ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setBoardView('current')}
+            >
+              Current
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={showingPrevious}
+              className={`btn btn-sm ${showingPrevious ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={() => setBoardView('previous')}
+            >
+              Previous match
+            </button>
           </div>
         </div>
 
-        {leaderboard.length === 0 ? (
-          <div className="empty-state">No predictions yet. Be the first on the board!</div>
+        {activeBoard.length === 0 ? (
+          <div className="empty-state">
+            {showingPrevious
+              ? 'No previous match leaderboard yet.'
+              : 'No predictions yet. Be the first on the board!'}
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -221,7 +321,7 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
                 </tr>
               </thead>
               <tbody>
-                {leaderboard.map((row) => (
+                {activeBoard.map((row) => (
                   <tr key={row.userId}>
                     <td>{row.rank}</td>
                     <td>

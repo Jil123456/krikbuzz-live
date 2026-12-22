@@ -1,7 +1,12 @@
 const { pool } = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
 const { scoreOverPredictions, getLeaderboard } = require('./predictions');
-const { generateAndPersistCommentary, broadcastInningsSummary } = require('./ai');
+const {
+  generateAndPersistCommentary,
+  broadcastInningsSummary,
+  getCurrentCycleSummaries,
+  setActiveSummaryCycle,
+} = require('./ai');
 const { broadcastBall, broadcastEvent } = require('../ws/hub');
 const { setCachedMatchSnapshot } = require('./snapshotCache');
 const { getLineup } = require('./lineups');
@@ -152,10 +157,15 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       );
       let cycleBalls = cycleBallsRes.rows;
 
+      let startedNewCycle = false;
+      let previousCycle = cycleStartSeq;
+
       // If previous delivery completed the match (and looping is enabled), start a fresh cycle
       // while keeping `seq` strictly increasing forever so reconnect replay never breaks.
       if (loop && match.status === 'completed') {
+        previousCycle = cycleStartSeq;
         cycleStartSeq = lastSeqOverall;
+        startedNewCycle = true;
         currentInnings = 1;
         battingTeam = match.team_a;
         bowlingTeam = match.team_b;
@@ -286,12 +296,28 @@ async function recordNextBall(matchId, { loop = false } = {}) {
         scoreboard,
       };
 
+      if (startedNewCycle) {
+        setActiveSummaryCycle(matchId, cycleStartSeq);
+      }
+
       // Warm the in-memory snapshot cache immediately after commit so new page loads are <5ms.
       setCachedMatchSnapshot(matchId, {
         match: formattedMatch,
         scoreboard,
         recentBalls: allCycleBallsAfter.slice(-30).map(formatBall),
+        summaries: getCurrentCycleSummaries(matchId, cycleStartSeq),
       });
+
+      if (startedNewCycle) {
+        broadcastEvent(matchId, {
+          type: 'cycle',
+          matchId,
+          cycleStartSeq,
+          previousCycle,
+          match: formattedMatch,
+          scoreboard,
+        });
+      }
 
       broadcastBall(matchId, ballMessage);
 
@@ -304,11 +330,12 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       }
 
       if (scoringSummary && scoringSummary.scoredCount > 0) {
-        getLeaderboard(matchId)
+        getLeaderboard(matchId, cycleStartSeq)
           .then((leaderboard) => {
             broadcastEvent(matchId, {
               type: 'leaderboard',
               matchId,
+              cycle: cycleStartSeq,
               innings: currentInnings,
               over: overNum,
               actualRuns: scoringSummary.actualRuns,

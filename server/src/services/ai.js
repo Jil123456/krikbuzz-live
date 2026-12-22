@@ -903,9 +903,12 @@ async function generateInningsSummary(match, inningsNum, allCycleBalls) {
     }
   }
 
+  const cycle = Number(match.cycle_start_seq ?? match.cycleStartSeq ?? 0);
+
   return {
     type: 'summary',
     matchId: match.id,
+    cycle,
     innings: Number(inningsNum),
     team: inn.team,
     runs: inn.runs,
@@ -916,10 +919,53 @@ async function generateInningsSummary(match, inningsNum, allCycleBalls) {
   };
 }
 
+// In-memory store of innings summaries for the active cycle only.
+// matchId -> { cycle: number, summaries: Array<summary> }
+const cycleSummaries = new Map();
+
+function recordInningsSummary(matchId, cycle, summary) {
+  const numericCycle = Number(cycle || 0);
+  const existing = cycleSummaries.get(matchId);
+  if (!existing || existing.cycle < numericCycle) {
+    cycleSummaries.set(matchId, { cycle: numericCycle, summaries: [summary] });
+    return;
+  }
+  if (existing.cycle > numericCycle) {
+    return; // ignore stale summary from an older cycle
+  }
+  const next = existing.summaries.filter((s) => Number(s.innings) !== Number(summary.innings));
+  next.push(summary);
+  next.sort((a, b) => Number(a.innings) - Number(b.innings));
+  existing.summaries = next;
+}
+
+function getCurrentCycleSummaries(matchId, activeCycle) {
+  const numericCycle = Number(activeCycle || 0);
+  const existing = cycleSummaries.get(matchId);
+  if (!existing || existing.cycle !== numericCycle) {
+    return [];
+  }
+  return existing.summaries;
+}
+
+function setActiveSummaryCycle(matchId, activeCycle) {
+  const numericCycle = Number(activeCycle || 0);
+  const existing = cycleSummaries.get(matchId);
+  if (!existing || existing.cycle < numericCycle) {
+    cycleSummaries.set(matchId, { cycle: numericCycle, summaries: [] });
+  }
+}
+
 function broadcastInningsSummary(match, inningsNum, allCycleBalls) {
+  const targetCycle = Number(match.cycle_start_seq ?? match.cycleStartSeq ?? 0);
   setImmediate(async () => {
     try {
       const summary = await generateInningsSummary(match, inningsNum, allCycleBalls);
+      const current = cycleSummaries.get(match.id);
+      if (current && current.cycle > targetCycle) {
+        return; // a newer loop has already started; drop the stale summary
+      }
+      recordInningsSummary(match.id, targetCycle, summary);
       broadcastEvent(match.id, summary);
     } catch (err) {
       console.error('Innings summary broadcast error:', err.message);
@@ -937,6 +983,9 @@ module.exports = {
   askTheMatch,
   generateInningsSummary,
   broadcastInningsSummary,
+  recordInningsSummary,
+  getCurrentCycleSummaries,
+  setActiveSummaryCycle,
   resetLlmCooldowns,
   getModerationApiKey,
 };

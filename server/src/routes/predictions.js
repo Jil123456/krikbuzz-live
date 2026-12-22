@@ -5,6 +5,7 @@ const {
   isValidBucket,
   getNextAllowedPrediction,
   getLeaderboard,
+  getPreviousCycle,
 } = require('../services/predictions');
 
 const router = express.Router({ mergeParams: true });
@@ -158,16 +159,39 @@ router.get('/predictions/me', requireAuth, async (req, res) => {
   });
 });
 
-// GET /api/matches/:id/leaderboard — public live leaderboard (cumulative across cycles)
+// GET /api/matches/:id/leaderboard — public live leaderboard for the current cycle
+// Supports optional ?cycle=previous (last completed cycle with predictions) or ?cycle=<int>.
 router.get('/leaderboard', async (req, res) => {
   const matchId = req.params.id;
-  const matchRes = await query('SELECT id FROM matches WHERE id = $1', [matchId]);
-  if (matchRes.rows.length === 0) {
+  const matchRes = await query('SELECT id, cycle_start_seq FROM matches WHERE id = $1', [matchId]);
+  const match = matchRes.rows[0];
+  if (!match) {
     return res.status(404).json({ error: 'Match not found' });
   }
 
-  const leaderboard = await getLeaderboard(matchId);
-  return res.json({ matchId, leaderboard });
+  const currentCycle = Number(match.cycle_start_seq || 0);
+  const rawCycle = req.query.cycle;
+
+  if (rawCycle === 'previous') {
+    const prevCycle = await getPreviousCycle(matchId, currentCycle);
+    if (prevCycle === null) {
+      return res.json({ matchId, cycle: null, leaderboard: [] });
+    }
+    const leaderboard = await getLeaderboard(matchId, prevCycle);
+    return res.json({ matchId, cycle: prevCycle, leaderboard });
+  }
+
+  let targetCycle = currentCycle;
+  if (rawCycle !== undefined && rawCycle !== '') {
+    const parsed = Number(rawCycle);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      return res.status(400).json({ error: 'cycle must be "previous" or a non-negative integer' });
+    }
+    targetCycle = parsed;
+  }
+
+  const leaderboard = await getLeaderboard(matchId, targetCycle);
+  return res.json({ matchId, cycle: targetCycle, leaderboard });
 });
 
 module.exports = router;

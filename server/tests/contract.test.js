@@ -20,6 +20,7 @@ const skipReason = !targetDbUrl
 const app = require('../src/index');
 const { pool, query } = require('../src/db');
 const { attachWsHub, closeWsHub } = require('../src/ws/hub');
+const { invalidateMatchSnapshot } = require('../src/services/snapshotCache');
 const { signToken } = require('../src/middleware/auth');
 const { runsToBucket, scorePrediction } = require('../src/services/predictions');
 const { chatRateLimiter } = require('../src/routes/chat');
@@ -238,11 +239,52 @@ test('full API and WebSocket contract against Postgres', { skip: skipReason }, a
     assert.equal(meNextCycle.length, 1);
     assert.equal(meNextCycle[0].cycle, lastSim.ball.seq);
 
-    // Leaderboard remains cumulative across cycles
+    // Leaderboard stays on current cycle while completed, then resets when new cycle starts
     res = await fetch(`${base}/api/matches/${matchId}/leaderboard`);
     assert.equal(res.status, 200);
     assert.equal((await res.json()).leaderboard[0].totalPoints, scorePrediction('6-10', over1Runs));
-    await query(`UPDATE matches SET status = 'live' WHERE id = $1`, [matchId]);
+
+    // Post a cycle 0 chat message, then start a new cycle and confirm chat/leaderboard/summaries reset
+    res = await fetch(`${base}/api/matches/${matchId}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ text: 'Cycle 0 chat' }),
+    });
+    assert.equal(res.status, 201);
+    assert.equal((await res.json()).message.cycle, 0);
+
+    await query(
+      `UPDATE matches SET status = 'live', current_innings = 1, batting_team = team_a, bowling_team = team_b, cycle_start_seq = $2 WHERE id = $1`,
+      [matchId, lastSim.ball.seq]
+    );
+    invalidateMatchSnapshot(matchId);
+
+    res = await fetch(`${base}/api/matches/${matchId}/leaderboard`);
+    assert.equal(res.status, 200);
+    const newCycleLb = await res.json();
+    assert.equal(newCycleLb.cycle, lastSim.ball.seq);
+    // Only the unscored pre-prediction for the new cycle exists (0 pts; no points carried over from cycle 0).
+    assert.equal(newCycleLb.leaderboard[0].totalPoints, 0);
+    assert.equal(newCycleLb.leaderboard[0].scoredCount, 0);
+
+    res = await fetch(`${base}/api/matches/${matchId}/leaderboard?cycle=previous`);
+    assert.equal(res.status, 200);
+    const prevLb = await res.json();
+    assert.equal(prevLb.cycle, 0);
+    assert.equal(prevLb.leaderboard[0].totalPoints, scorePrediction('6-10', over1Runs));
+
+    res = await fetch(`${base}/api/matches/${matchId}/chat`);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).messages, []);
+
+    res = await fetch(`${base}/api/matches/${matchId}`);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).summaries, []);
+
+    // Restore cycle_start_seq = 0 for the remaining checks in this test
+    await query(`UPDATE matches SET cycle_start_seq = 0 WHERE id = $1`, [matchId]);
+    invalidateMatchSnapshot(matchId);
+    chatRateLimiter.reset();
 
     // Chat moderation (422) & rate limit (429)
     res = await fetch(`${base}/api/matches/${matchId}/chat`, {
@@ -252,10 +294,10 @@ test('full API and WebSocket contract against Postgres', { skip: skipReason }, a
     });
     assert.equal(res.status, 422);
 
-    // Abusive message must NOT be stored in chat history
+    // Abusive message must NOT be stored in chat history (1 message already exists from Cycle 0 check)
     res = await fetch(`${base}/api/matches/${matchId}/chat`);
     assert.equal(res.status, 200);
-    assert.equal((await res.json()).messages.length, 0);
+    assert.equal((await res.json()).messages.length, 1);
 
     for (let i = 0; i < 4; i++) {
       res = await fetch(`${base}/api/matches/${matchId}/chat`, {

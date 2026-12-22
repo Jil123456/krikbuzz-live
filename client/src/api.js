@@ -85,6 +85,8 @@ export const api = {
     request(`/api/matches/${encodeURIComponent(id)}/predictions/me`, { token }),
   getLeaderboard: (id) =>
     request(`/api/matches/${encodeURIComponent(id)}/leaderboard`),
+  getPreviousLeaderboard: (id) =>
+    request(`/api/matches/${encodeURIComponent(id)}/leaderboard?cycle=previous`),
   getChat: (id, limit = 50) =>
     request(`/api/matches/${encodeURIComponent(id)}/chat?limit=${limit}`),
   sendChat: (id, text, token) =>

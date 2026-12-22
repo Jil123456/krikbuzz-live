@@ -18,6 +18,8 @@ const {
   scorePrediction,
   scoreOverPredictions,
   getNextAllowedPrediction,
+  getLeaderboard,
+  getPreviousCycle,
 } = require('../src/services/predictions');
 const { createRateLimiter } = require('../src/services/rateLimit');
 const {
@@ -28,6 +30,9 @@ const {
   buildMatchFacts,
   askTheMatch,
   generateInningsSummary,
+  recordInningsSummary,
+  getCurrentCycleSummaries,
+  setActiveSummaryCycle,
   resetLlmCooldowns,
   getModerationApiKey,
 } = require('../src/services/ai');
@@ -685,4 +690,140 @@ test('snapshotCache prevents slow loads from overwriting newer data and clears f
   assert.equal(attempts, 2);
   assert.equal(recovered.scoreboard.lastSeq, 6);
   invalidateMatchSnapshot(matchId);
+});
+
+test('new cycle resets chat, leaderboard, and innings summaries while preserving previous cycle', async () => {
+  const origQuery = db.query;
+  const origJwtSecret = process.env.JWT_SECRET;
+  const express = require('express');
+  const { signToken } = require('../src/middleware/auth');
+  const chatRouter = require('../src/routes/chat');
+  process.env.JWT_SECRET = 'test-secret-for-cycle-isolation';
+  chatRouter.chatRateLimiter.reset();
+
+  const matchId = 'cycle-reset-demo';
+  let currentCycle = 0;
+  const chatRows = [];
+  const predictionRows = [
+    { user_id: 1, name: 'Jil', cycle: 0, points_awarded: 10 },
+    { user_id: 2, name: 'Rahul', cycle: 0, points_awarded: 3 },
+  ];
+
+  db.query = async (sql, params) => {
+    if (sql.includes('SELECT id, cycle_start_seq FROM matches')) {
+      return { rows: [{ id: matchId, cycle_start_seq: currentCycle }] };
+    }
+    if (sql.includes('SELECT cycle_start_seq FROM matches')) {
+      return { rows: [{ cycle_start_seq: currentCycle }] };
+    }
+    if (sql.includes('INSERT INTO chat_messages')) {
+      const row = {
+        id: chatRows.length + 1,
+        match_id: params[0],
+        user_id: params[1],
+        user_name: params[2],
+        cycle: Number(params[3]),
+        text: params[4],
+        created_at: new Date(),
+      };
+      chatRows.push(row);
+      return { rows: [row] };
+    }
+    if (sql.includes('FROM chat_messages')) {
+      const cycle = Number(params[1]);
+      return { rows: chatRows.filter((r) => r.match_id === params[0] && r.cycle === cycle) };
+    }
+    if (sql.includes('MAX(cycle)')) {
+      const before = Number(params[1]);
+      const prev = predictionRows
+        .filter((r) => r.cycle < before)
+        .reduce((max, r) => (max === null || r.cycle > max ? r.cycle : max), null);
+      return { rows: [{ prev_cycle: prev }] };
+    }
+    if (sql.includes('FROM predictions p')) {
+      const cycle = Number(params[1]);
+      const grouped = new Map();
+      for (const r of predictionRows) {
+        if (r.cycle !== cycle) continue;
+        if (!grouped.has(r.user_id)) {
+          grouped.set(r.user_id, {
+            user_id: r.user_id,
+            name: r.name,
+            total_points: 0,
+            predictions_count: 0,
+            scored_count: 0,
+            exact_hits: 0,
+            adjacent_hits: 0,
+          });
+        }
+        const entry = grouped.get(r.user_id);
+        entry.total_points += r.points_awarded;
+        entry.predictions_count += 1;
+        entry.scored_count += 1;
+        if (r.points_awarded === 10) entry.exact_hits += 1;
+        if (r.points_awarded === 3) entry.adjacent_hits += 1;
+      }
+      return {
+        rows: Array.from(grouped.values()).sort((a, b) => b.total_points - a.total_points),
+      };
+    }
+    return { rows: [] };
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/matches/:id', chatRouter);
+  const server = http.createServer(app);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}/api/matches/${matchId}`;
+  const fanToken = signToken({ id: 1, email: 'jil@example.com', name: 'Jil', role: 'fan' });
+
+  try {
+    // Cycle 0 has chat message, leaderboard points, and an innings summary.
+    let res = await fetch(`${base}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ text: 'Cycle 0 banter!' }),
+    });
+    assert.equal(res.status, 201);
+    assert.equal((await res.json()).message.cycle, 0);
+
+    res = await fetch(`${base}/chat`);
+    assert.equal((await res.json()).messages.length, 1);
+    assert.equal((await getLeaderboard(matchId)).length, 2);
+
+    recordInningsSummary(matchId, 0, { type: 'summary', cycle: 0, innings: 1, highlights: ['a', 'b', 'c'] });
+    assert.equal(getCurrentCycleSummaries(matchId, 0).length, 1);
+
+    // Start a new cycle (e.g. demo match loops at seq = 12). Old rows are NOT deleted.
+    currentCycle = 12;
+    setActiveSummaryCycle(matchId, 12);
+
+    // Chat, leaderboard, and innings summaries must all be empty for the new cycle.
+    res = await fetch(`${base}/chat`);
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).messages, []);
+    assert.equal(chatRows.length, 1, 'old chat messages must not be deleted');
+
+    assert.deepEqual(await getLeaderboard(matchId), []);
+    assert.deepEqual(getCurrentCycleSummaries(matchId, 12), []);
+
+    // A late summary arriving for cycle 0 must be ignored in cycle 12.
+    recordInningsSummary(matchId, 0, { type: 'summary', cycle: 0, innings: 2, highlights: ['x', 'y', 'z'] });
+    assert.deepEqual(getCurrentCycleSummaries(matchId, 12), []);
+
+    // Previous match leaderboard still returns cycle 0's final standings.
+    const prevCycle = await getPreviousCycle(matchId, 12);
+    assert.equal(prevCycle, 0);
+    const prevBoard = await getLeaderboard(matchId, prevCycle);
+    assert.equal(prevBoard.length, 2);
+    assert.equal(prevBoard[0].name, 'Jil');
+    assert.equal(prevBoard[0].totalPoints, 10);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    db.query = origQuery;
+    if (origJwtSecret !== undefined) process.env.JWT_SECRET = origJwtSecret;
+    else delete process.env.JWT_SECRET;
+  }
 });

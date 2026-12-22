@@ -1,4 +1,4 @@
-const { query } = require('../db');
+const db = require('../db');
 
 const BUCKETS = ['0-5', '6-10', '11+'];
 
@@ -61,10 +61,19 @@ async function scoreOverPredictions(client, matchId, cycle, innings, overNum, ac
 }
 
 /**
- * Returns ranked leaderboard rows for a match.
+ * Returns ranked leaderboard rows for a single cycle of a match.
+ * Defaults to the match's current matches.cycle_start_seq when cycle is omitted.
  */
-async function getLeaderboard(matchId) {
-  const result = await query(
+async function getLeaderboard(matchId, cycle = null) {
+  let targetCycle = cycle;
+  if (targetCycle === null || targetCycle === undefined) {
+    const matchRes = await db.query('SELECT cycle_start_seq FROM matches WHERE id = $1', [matchId]);
+    targetCycle = Number(matchRes.rows[0]?.cycle_start_seq || 0);
+  } else {
+    targetCycle = Number(targetCycle);
+  }
+
+  const result = await db.query(
     `SELECT
        u.id AS user_id,
        u.name,
@@ -75,10 +84,10 @@ async function getLeaderboard(matchId) {
        COUNT(*) FILTER (WHERE p.points_awarded = 3)::INT AS adjacent_hits
      FROM predictions p
      JOIN users u ON u.id = p.user_id
-     WHERE p.match_id = $1
+     WHERE p.match_id = $1 AND p.cycle = $2
      GROUP BY u.id, u.name
      ORDER BY total_points DESC, exact_hits DESC, scored_count DESC, u.name ASC`,
-    [matchId]
+    [matchId, targetCycle]
   );
 
   return result.rows.map((row, idx) => ({
@@ -91,6 +100,21 @@ async function getLeaderboard(matchId) {
     exactHits: Number(row.exact_hits),
     adjacentHits: Number(row.adjacent_hits),
   }));
+}
+
+/**
+ * Finds the most recent previous cycle with predictions before currentCycle.
+ * Returns null when no previous cycle exists.
+ */
+async function getPreviousCycle(matchId, currentCycle) {
+  const res = await db.query(
+    `SELECT MAX(cycle)::INT AS prev_cycle
+     FROM predictions
+     WHERE match_id = $1 AND cycle < $2`,
+    [matchId, Number(currentCycle || 0)]
+  );
+  const val = res.rows[0]?.prev_cycle;
+  return val === null || val === undefined ? null : Number(val);
 }
 
 /**
@@ -132,4 +156,5 @@ module.exports = {
   scoreOverPredictions,
   getNextAllowedPrediction,
   getLeaderboard,
+  getPreviousCycle,
 };

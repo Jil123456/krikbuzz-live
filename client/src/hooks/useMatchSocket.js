@@ -67,6 +67,9 @@ export function useMatchSocket(matchId, reloadKey = 0) {
   const [balls, setBalls] = useState([])
   const [chatMessages, setChatMessages] = useState([])
   const [leaderboard, setLeaderboard] = useState([])
+  const [previousLeaderboard, setPreviousLeaderboard] = useState([])
+  const [previousCycle, setPreviousCycle] = useState(null)
+  const [cycleResetVersion, setCycleResetVersion] = useState(0)
   const [inningsSummary, setInningsSummary] = useState(null)
   const [wicketAlert, setWicketAlert] = useState(null)
   const [usingCache, setUsingCache] = useState(false)
@@ -75,6 +78,7 @@ export function useMatchSocket(matchId, reloadKey = 0) {
   const [error, setError] = useState(null)
 
   const lastSeqRef = useRef(0)
+  const currentCycleRef = useRef(null)
   const wsRef = useRef(null)
   const reconnectTimerRef = useRef(null)
   const retryCountRef = useRef(0)
@@ -85,24 +89,57 @@ export function useMatchSocket(matchId, reloadKey = 0) {
 
     cancelledRef.current = false
     lastSeqRef.current = readLastSeq(matchId)
+    currentCycleRef.current = null
     retryCountRef.current = 0
     let hasOpenedOnce = false
     let hydrateTimer = null
     let hydrateAttempts = 0
 
-    const syncChatAndLeaderboard = () => {
+    const syncChatAndLeaderboard = ({ replaceChat = false } = {}) => {
       Promise.allSettled([
         api.getChat(matchId, 50),
         api.getLeaderboard(matchId),
-      ]).then(([chatResult, lbResult]) => {
+        api.getPreviousLeaderboard(matchId),
+      ]).then(([chatResult, lbResult, prevLbResult]) => {
         if (cancelledRef.current) return
         if (chatResult.status === 'fulfilled' && Array.isArray(chatResult.value?.messages)) {
-          setChatMessages((prev) => mergeChatMessages(prev, chatResult.value.messages))
+          setChatMessages((prev) =>
+            replaceChat ? chatResult.value.messages : mergeChatMessages(prev, chatResult.value.messages)
+          )
         }
         if (lbResult.status === 'fulfilled' && Array.isArray(lbResult.value?.leaderboard)) {
           setLeaderboard(lbResult.value.leaderboard)
         }
+        if (prevLbResult.status === 'fulfilled' && Array.isArray(prevLbResult.value?.leaderboard)) {
+          setPreviousLeaderboard(prevLbResult.value.leaderboard)
+          setPreviousCycle(
+            prevLbResult.value.cycle === null || prevLbResult.value.cycle === undefined
+              ? null
+              : Number(prevLbResult.value.cycle)
+          )
+        }
       })
+    }
+
+    const handleNewCycle = (newCycle, { keepBall = null, nextMatch = null, nextScoreboard = null } = {}) => {
+      const numericCycle = Number(newCycle)
+      if (!Number.isFinite(numericCycle)) return
+      currentCycleRef.current = numericCycle
+      if (nextMatch) setMatch(nextMatch)
+      if (nextScoreboard) setScoreboard(nextScoreboard)
+      setBalls(keepBall ? [keepBall] : [])
+      setChatMessages([])
+      setLeaderboard([])
+      setInningsSummary(null)
+      setWicketAlert(null)
+      setCycleResetVersion((v) => v + 1)
+      writeCachedSnapshot(matchId, {
+        match: nextMatch || null,
+        scoreboard: nextScoreboard || null,
+        balls: keepBall ? [keepBall] : [],
+        savedAt: new Date().toISOString(),
+      })
+      syncChatAndLeaderboard({ replaceChat: true })
     }
 
     const connectWs = () => {
@@ -138,14 +175,41 @@ export function useMatchSocket(matchId, reloadKey = 0) {
           return
         }
 
+        if (msg.type === 'cycle' && msg.cycleStartSeq !== undefined) {
+          const nextCycle = Number(msg.cycleStartSeq)
+          if (currentCycleRef.current === null || nextCycle > currentCycleRef.current) {
+            handleNewCycle(nextCycle, {
+              nextMatch: msg.match || null,
+              nextScoreboard: msg.scoreboard || null,
+            })
+          }
+          return
+        }
+
         if (msg.type === 'snapshot') {
-          if (msg.match) setMatch(msg.match)
-          if (msg.scoreboard) {
-            setScoreboard(msg.scoreboard)
-            if (typeof msg.scoreboard.lastSeq === 'number' && msg.scoreboard.lastSeq > lastSeqRef.current) {
-              lastSeqRef.current = msg.scoreboard.lastSeq
-              writeLastSeq(matchId, lastSeqRef.current)
+          const snapCycle =
+            msg.match?.cycleStartSeq !== undefined
+              ? Number(msg.match.cycleStartSeq)
+              : msg.scoreboard?.cycleStartSeq !== undefined
+                ? Number(msg.scoreboard.cycleStartSeq)
+                : null
+
+          if (snapCycle !== null && currentCycleRef.current !== null && snapCycle > currentCycleRef.current) {
+            handleNewCycle(snapCycle, {
+              nextMatch: msg.match || null,
+              nextScoreboard: msg.scoreboard || null,
+            })
+          } else {
+            if (snapCycle !== null && currentCycleRef.current === null) {
+              currentCycleRef.current = snapCycle
             }
+            if (msg.match) setMatch(msg.match)
+            if (msg.scoreboard) setScoreboard(msg.scoreboard)
+          }
+
+          if (msg.scoreboard && typeof msg.scoreboard.lastSeq === 'number' && msg.scoreboard.lastSeq > lastSeqRef.current) {
+            lastSeqRef.current = msg.scoreboard.lastSeq
+            writeLastSeq(matchId, lastSeqRef.current)
           }
           return
         }
@@ -157,6 +221,24 @@ export function useMatchSocket(matchId, reloadKey = 0) {
             lastSeqRef.current = seq
             writeLastSeq(matchId, seq)
           }
+
+          const ballCycle =
+            msg.scoreboard?.cycleStartSeq !== undefined ? Number(msg.scoreboard.cycleStartSeq) : null
+          const isNewCycle =
+            ballCycle !== null && currentCycleRef.current !== null && ballCycle > currentCycleRef.current
+
+          if (ballCycle !== null && currentCycleRef.current === null) {
+            currentCycleRef.current = ballCycle
+          }
+
+          if (isNewCycle) {
+            handleNewCycle(ballCycle, {
+              keepBall: msg,
+              nextScoreboard: msg.scoreboard || null,
+            })
+            return
+          }
+
           if (msg.scoreboard) setScoreboard(msg.scoreboard)
 
           setBalls((prev) => {
@@ -196,6 +278,13 @@ export function useMatchSocket(matchId, reloadKey = 0) {
         }
 
         if (msg.type === 'chat' && msg.message) {
+          if (
+            msg.message.cycle !== undefined &&
+            currentCycleRef.current !== null &&
+            Number(msg.message.cycle) < currentCycleRef.current
+          ) {
+            return
+          }
           setChatMessages((prev) => {
             if (prev.some((m) => m.id === msg.message.id)) return prev
             const next = [...prev, msg.message]
@@ -205,11 +294,25 @@ export function useMatchSocket(matchId, reloadKey = 0) {
         }
 
         if (msg.type === 'leaderboard' && Array.isArray(msg.leaderboard)) {
+          if (
+            msg.cycle !== undefined &&
+            currentCycleRef.current !== null &&
+            Number(msg.cycle) < currentCycleRef.current
+          ) {
+            return
+          }
           setLeaderboard(msg.leaderboard)
           return
         }
 
         if (msg.type === 'summary' && Array.isArray(msg.highlights)) {
+          if (
+            msg.cycle !== undefined &&
+            currentCycleRef.current !== null &&
+            Number(msg.cycle) !== currentCycleRef.current
+          ) {
+            return
+          }
           setInningsSummary(msg)
         }
       })
@@ -235,8 +338,12 @@ export function useMatchSocket(matchId, reloadKey = 0) {
         const matchData = await api.getMatch(matchId)
         if (cancelledRef.current) return
 
+        const initialCycle = Number(matchData.match?.cycleStartSeq || 0)
+        currentCycleRef.current = initialCycle
         setMatch(matchData.match)
         setScoreboard(matchData.scoreboard)
+        const serverSummaries = Array.isArray(matchData.summaries) ? matchData.summaries : []
+        setInningsSummary(serverSummaries.length > 0 ? serverSummaries[serverSummaries.length - 1] : null)
         setUsingCache(false)
         setError(null)
         hydrateAttempts = 0
@@ -307,6 +414,9 @@ export function useMatchSocket(matchId, reloadKey = 0) {
     chatMessages,
     leaderboard,
     setLeaderboard,
+    previousLeaderboard,
+    previousCycle,
+    cycleResetVersion,
     inningsSummary,
     wicketAlert,
     clearWicketAlert: () => setWicketAlert(null),

@@ -118,14 +118,23 @@ CREATE INDEX IF NOT EXISTS idx_predictions_match_user
   ON predictions (match_id, user_id);
 
 -- M5: Moderated realtime fan chat per match
+-- cycle matches matches.cycle_start_seq so each demo loop starts with an empty chat without deleting old messages.
 CREATE TABLE IF NOT EXISTS chat_messages (
   id         BIGSERIAL PRIMARY KEY,
   match_id   TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
   user_id    INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   user_name  TEXT NOT NULL,
+  cycle      INT NOT NULL DEFAULT 0 CHECK (cycle >= 0),
   text       TEXT NOT NULL CHECK (char_length(text) > 0 AND char_length(text) <= 500),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Idempotent migration for existing databases created before chat_messages.cycle
+ALTER TABLE chat_messages
+  ADD COLUMN IF NOT EXISTS cycle INT NOT NULL DEFAULT 0;
+
 CREATE INDEX IF NOT EXISTS idx_chat_messages_match_created
   ON chat_messages (match_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_match_cycle_created
+  ON chat_messages (match_id, cycle, created_at DESC);

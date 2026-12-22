@@ -36,6 +36,9 @@ export default function App() {
     balls,
     chatMessages,
     leaderboard,
+    previousLeaderboard,
+    previousCycle,
+    cycleResetVersion,
     inningsSummary,
     wicketAlert,
     clearWicketAlert,
@@ -284,6 +287,9 @@ export default function App() {
                   match={match}
                   scoreboard={scoreboard}
                   leaderboard={leaderboard}
+                  previousLeaderboard={previousLeaderboard}
+                  previousCycle={previousCycle}
+                  cycleResetVersion={cycleResetVersion}
                   token={token}
                   user={user}
                   onRequireAuth={() => setAuthModal({ open: true, mode: 'login' })}

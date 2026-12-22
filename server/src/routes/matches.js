@@ -4,6 +4,7 @@ const { requireAuth, requireRole } = require('../middleware/auth');
 const { formatBall, formatMatch, computeScoreboard } = require('../services/scoreboard');
 const { recordNextBall } = require('../services/ballSimulator');
 const { getCachedMatchSnapshot, setCachedMatchSnapshot } = require('../services/snapshotCache');
+const { getCurrentCycleSummaries } = require('../services/ai');
 
 const router = express.Router();
 
@@ -54,6 +55,7 @@ router.get('/:id', async (req, res) => {
     // Return only the latest 30 deliveries for fast initial page render.
     // Full replay remains available at GET /api/matches/:id/balls?since=<seq>.
     recentBalls: ballsRes.rows.slice(-30).map(formatBall),
+    summaries: getCurrentCycleSummaries(row.id, Number(row.cycle_start_seq || 0)),
   };
   setCachedMatchSnapshot(row.id, payload);
   return res.json(payload);

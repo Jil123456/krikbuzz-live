@@ -220,6 +220,7 @@ function computeScoreboard(rawBalls, match) {
     currentBowler: currentBowlerName,
     lastWicket,
     overBreakdown,
+    cycleStartSeq,
     lastSeq: lastBall ? lastBall.seq : cycleStartSeq,
     lastBall,
     innings1: inningsMap[1],
