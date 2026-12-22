@@ -93,11 +93,43 @@ async function getLeaderboard(matchId) {
   }));
 }
 
+/**
+ * Computes the single next over a fan is allowed to predict for a match:
+ * - While status === 'completed': innings 1, over 1, cycle = maxSeqAll (next loop's cycle_start_seq).
+ * - Otherwise: maxOver = highest over_num with any ball in current innings & cycle (0 if none).
+ *   - maxOver === 0 -> (currentInnings, 1, cycleStartSeq)
+ *   - maxOver < oversLimit -> (currentInnings, maxOver + 1, cycleStartSeq)
+ *   - maxOver >= oversLimit && currentInnings === 1 -> (2, 1, cycleStartSeq)
+ *   - maxOver >= oversLimit && currentInnings === 2 -> null (final over of match in progress)
+ */
+function getNextAllowedPrediction(match, maxOverInCurrentInnings, maxSeqAll = 0) {
+  const oversLimit = Number(match.overs_limit ?? match.oversLimit ?? 20);
+  const currentInnings = Number(match.current_innings ?? match.currentInnings ?? 1);
+  const cycleStartSeq = Number(match.cycle_start_seq ?? match.cycleStartSeq ?? 0);
+
+  if (match.status === 'completed') {
+    return { innings: 1, over: 1, cycle: Number(maxSeqAll || 0) };
+  }
+
+  const maxOver = Number(maxOverInCurrentInnings || 0);
+  if (maxOver <= 0) {
+    return { innings: currentInnings, over: 1, cycle: cycleStartSeq };
+  }
+  if (maxOver < oversLimit) {
+    return { innings: currentInnings, over: maxOver + 1, cycle: cycleStartSeq };
+  }
+  if (currentInnings === 1) {
+    return { innings: 2, over: 1, cycle: cycleStartSeq };
+  }
+  return null;
+}
+
 module.exports = {
   BUCKETS,
   isValidBucket,
   runsToBucket,
   scorePrediction,
   scoreOverPredictions,
+  getNextAllowedPrediction,
   getLeaderboard,
 };

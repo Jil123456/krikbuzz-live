@@ -1,7 +1,11 @@
 const express = require('express');
-const { query } = require('../db');
+const { pool, query } = require('../db');
 const { requireAuth } = require('../middleware/auth');
-const { isValidBucket, getLeaderboard } = require('../services/predictions');
+const {
+  isValidBucket,
+  getNextAllowedPrediction,
+  getLeaderboard,
+} = require('../services/predictions');
 
 const router = express.Router({ mergeParams: true });
 
@@ -15,49 +19,74 @@ router.post('/predictions', requireAuth, async (req, res) => {
   if (!Number.isInteger(innings) || (innings !== 1 && innings !== 2)) {
     return res.status(400).json({ error: 'innings must be 1 or 2' });
   }
+  if (!Number.isInteger(overNum) || overNum < 1) {
+    return res.status(400).json({ error: 'over must be a positive integer' });
+  }
   if (!isValidBucket(bucket)) {
     return res.status(400).json({ error: 'bucket must be one of: 0-5, 6-10, 11+' });
   }
 
-  const matchRes = await query('SELECT * FROM matches WHERE id = $1', [matchId]);
-  const match = matchRes.rows[0];
-  if (!match) {
-    return res.status(404).json({ error: 'Match not found' });
-  }
-
-  const oversLimit = Number(match.overs_limit);
-  if (!Number.isInteger(overNum) || overNum < 1 || overNum > oversLimit) {
-    return res.status(400).json({ error: `over must be an integer between 1 and ${oversLimit}` });
-  }
-
-  if (match.status === 'completed') {
-    return res.status(409).json({ error: 'Match is completed; predictions are locked' });
-  }
-  if (innings < Number(match.current_innings)) {
-    return res.status(409).json({ error: 'That innings has already ended; predictions are locked' });
-  }
-
-  // Lock once ANY ball of that (innings, over) has been bowled in the current cycle.
-  const startedRes = await query(
-    `SELECT 1 FROM balls
-     WHERE match_id = $1 AND seq > $2 AND innings = $3 AND over_num = $4
-     LIMIT 1`,
-    [matchId, Number(match.cycle_start_seq || 0), innings, overNum]
-  );
-  if (startedRes.rows.length > 0) {
-    return res.status(409).json({
-      error: `Predictions for innings ${innings} over ${overNum} are locked because the over has started`,
-    });
-  }
-
+  const client = await pool.connect();
   try {
-    const cycle = Number(match.cycle_start_seq || 0);
-    const insertRes = await query(
+    await client.query('BEGIN');
+
+    // Lock the match row so no ball can be bowled between checking the allowed over and inserting.
+    const matchRes = await client.query(
+      'SELECT * FROM matches WHERE id = $1 FOR UPDATE',
+      [matchId]
+    );
+    const match = matchRes.rows[0];
+    if (!match) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Match not found' });
+    }
+
+    const oversLimit = Number(match.overs_limit);
+    if (overNum > oversLimit) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `over must be an integer between 1 and ${oversLimit}` });
+    }
+
+    let allowed;
+    if (match.status === 'completed') {
+      const maxSeqRes = await client.query(
+        'SELECT COALESCE(MAX(seq), 0)::INT AS max_seq FROM balls WHERE match_id = $1',
+        [matchId]
+      );
+      allowed = getNextAllowedPrediction(match, 0, maxSeqRes.rows[0].max_seq);
+    } else {
+      const maxOverRes = await client.query(
+        `SELECT COALESCE(MAX(over_num), 0)::INT AS max_over
+         FROM balls
+         WHERE match_id = $1 AND seq > $2 AND innings = $3`,
+        [matchId, Number(match.cycle_start_seq || 0), Number(match.current_innings)]
+      );
+      allowed = getNextAllowedPrediction(match, maxOverRes.rows[0].max_over, 0);
+    }
+
+    if (!allowed) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'No prediction window is currently open until the next match cycle starts',
+      });
+    }
+
+    if (innings !== allowed.innings || overNum !== allowed.over) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: `Only the next over (innings ${allowed.innings}, over ${allowed.over}) can be predicted right now`,
+      });
+    }
+
+    const insertRes = await client.query(
       `INSERT INTO predictions (match_id, user_id, cycle, innings, over_num, bucket)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, match_id, user_id, cycle, innings, over_num, bucket, points_awarded, created_at`,
-      [matchId, req.user.id, cycle, innings, overNum, bucket]
+      [matchId, req.user.id, allowed.cycle, innings, overNum, bucket]
     );
+
+    await client.query('COMMIT');
+
     const row = insertRes.rows[0];
     return res.status(201).json({
       prediction: {
@@ -73,25 +102,39 @@ router.post('/predictions', requireAuth, async (req, res) => {
       },
     });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     if (err.code === '23505') {
       return res.status(409).json({
         error: `You have already submitted a prediction for innings ${innings} over ${overNum}`,
       });
     }
     throw err;
+  } finally {
+    client.release();
   }
 });
 
 // GET /api/matches/:id/predictions/me — authenticated user's predictions for the current cycle
 router.get('/predictions/me', requireAuth, async (req, res) => {
   const matchId = req.params.id;
-  const matchRes = await query('SELECT id, cycle_start_seq FROM matches WHERE id = $1', [matchId]);
+  const matchRes = await query(
+    'SELECT id, status, cycle_start_seq FROM matches WHERE id = $1',
+    [matchId]
+  );
   const match = matchRes.rows[0];
   if (!match) {
     return res.status(404).json({ error: 'Match not found' });
   }
 
-  const cycle = Number(match.cycle_start_seq || 0);
+  let cycle = Number(match.cycle_start_seq || 0);
+  if (match.status === 'completed') {
+    const maxSeqRes = await query(
+      'SELECT COALESCE(MAX(seq), 0)::INT AS max_seq FROM balls WHERE match_id = $1',
+      [matchId]
+    );
+    cycle = Number(maxSeqRes.rows[0].max_seq);
+  }
+
   const result = await query(
     `SELECT id, match_id, user_id, cycle, innings, over_num, bucket, points_awarded, created_at
      FROM predictions
@@ -115,7 +158,7 @@ router.get('/predictions/me', requireAuth, async (req, res) => {
   });
 });
 
-// GET /api/matches/:id/leaderboard — public live leaderboard
+// GET /api/matches/:id/leaderboard — public live leaderboard (cumulative across cycles)
 router.get('/leaderboard', async (req, res) => {
   const matchId = req.params.id;
   const matchRes = await query('SELECT id FROM matches WHERE id = $1', [matchId]);

@@ -3,7 +3,12 @@ const assert = require('node:assert/strict');
 
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
 const { getCurrentParticipants } = require('../src/services/ballSimulator');
-const { runsToBucket, scorePrediction, scoreOverPredictions } = require('../src/services/predictions');
+const {
+  runsToBucket,
+  scorePrediction,
+  scoreOverPredictions,
+  getNextAllowedPrediction,
+} = require('../src/services/predictions');
 const { createRateLimiter } = require('../src/services/rateLimit');
 const {
   moderateMessage,
@@ -145,6 +150,34 @@ test('scoreOverPredictions scopes scoring strictly to the current cycle', async 
   assert.equal(result.actualBucket, '6-10');
   assert.match(calls[0].sql, /cycle = \$2/);
   assert.deepEqual(calls[0].params, ['demo', 240, 1, 2, '6-10']);
+});
+
+test('getNextAllowedPrediction enforces next over, innings transition, and completed loop', () => {
+  // No balls yet -> innings 1 over 1
+  assert.deepEqual(
+    getNextAllowedPrediction({ status: 'live', overs_limit: 20, current_innings: 1, cycle_start_seq: 10 }, 0, 10),
+    { innings: 1, over: 1, cycle: 10 }
+  );
+  // Ball bowled in over 3 -> only over 4 allowed
+  assert.deepEqual(
+    getNextAllowedPrediction({ status: 'live', overs_limit: 20, current_innings: 1, cycle_start_seq: 10 }, 3, 28),
+    { innings: 1, over: 4, cycle: 10 }
+  );
+  // Final over of innings 1 -> innings 2 over 1
+  assert.deepEqual(
+    getNextAllowedPrediction({ status: 'live', overs_limit: 20, current_innings: 1, cycle_start_seq: 10 }, 20, 130),
+    { innings: 2, over: 1, cycle: 10 }
+  );
+  // Final over of innings 2 while still live -> null (wait for completed)
+  assert.equal(
+    getNextAllowedPrediction({ status: 'live', overs_limit: 20, current_innings: 2, cycle_start_seq: 10 }, 20, 240),
+    null
+  );
+  // Completed match -> innings 1 over 1 stored under next cycle (MAX(seq))
+  assert.deepEqual(
+    getNextAllowedPrediction({ status: 'completed', overs_limit: 20, current_innings: 2, cycle_start_seq: 10 }, 20, 250),
+    { innings: 1, over: 1, cycle: 250 }
+  );
 });
 
 test('sliding-window rate limiter enforces 5 requests per 10 seconds', () => {

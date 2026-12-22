@@ -7,19 +7,36 @@ const BUCKETS = [
   { value: '11+', hint: 'Big over' },
 ]
 
+function getAllowedTarget(match, scoreboard) {
+  const oversLimit = match?.oversLimit || scoreboard?.oversLimit || 20
+  const currentInnings = scoreboard?.innings || match?.currentInnings || 1
+
+  if (match?.status === 'completed') {
+    return { innings: 1, over: 1, label: 'Next match · Innings 1, Over 1' }
+  }
+
+  const breakdown = Array.isArray(scoreboard?.overBreakdown) ? scoreboard.overBreakdown : []
+  const maxOver = breakdown.reduce((max, ov) => Math.max(max, Number(ov.over) || 0), 0)
+
+  if (maxOver <= 0) {
+    return { innings: currentInnings, over: 1, label: `Innings ${currentInnings}, Over 1` }
+  }
+  if (maxOver < oversLimit) {
+    return { innings: currentInnings, over: maxOver + 1, label: `Innings ${currentInnings}, Over ${maxOver + 1}` }
+  }
+  if (currentInnings === 1) {
+    return { innings: 2, over: 1, label: 'Innings 2, Over 1' }
+  }
+  return null
+}
+
 export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, token, user, onRequireAuth }) {
   const [selectedBucket, setSelectedBucket] = useState('6-10')
   const [myPredictions, setMyPredictions] = useState([])
-  const [targetOver, setTargetOver] = useState(1)
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState(null)
 
-  const currentInnings = scoreboard?.innings || 1
-  const oversLimit = match?.oversLimit || 20
-  const legalBalls = scoreboard?.legalBalls || 0
-  // Next over that hasn't started yet (locked as soon as ball 1 of an over is bowled)
-  const firstOpenOver = Math.min(oversLimit, legalBalls === 0 ? 1 : Math.floor(legalBalls / 6) + 2)
-  const effectiveTargetOver = Math.min(Math.max(targetOver, firstOpenOver), oversLimit)
+  const allowed = getAllowedTarget(match, scoreboard)
 
   const refreshMine = useCallback(async () => {
     if (!token) return
@@ -43,12 +60,12 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
     return () => {
       active = false
     }
-  }, [matchId, token, leaderboard])
+  }, [matchId, token, leaderboard, match?.status, match?.cycleStartSeq])
 
   const visiblePredictions = token ? myPredictions : []
-  const alreadyPredicted = visiblePredictions.some(
-    (p) => p.innings === currentInnings && p.over === effectiveTargetOver
-  )
+  const alreadyPredicted = allowed
+    ? visiblePredictions.some((p) => p.innings === allowed.innings && p.over === allowed.over)
+    : false
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -56,32 +73,35 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
       onRequireAuth()
       return
     }
+    if (!allowed) return
+
     setSubmitting(true)
     setFeedback(null)
     try {
       await api.submitPrediction(
         matchId,
-        { innings: currentInnings, over: effectiveTargetOver, bucket: selectedBucket },
+        { innings: allowed.innings, over: allowed.over, bucket: selectedBucket },
         token
       )
-      setFeedback({ type: 'success', text: `Locked in "${selectedBucket}" for innings ${currentInnings}, over ${effectiveTargetOver}!` })
+      setFeedback({
+        type: 'success',
+        text: `Locked in "${selectedBucket}" for ${allowed.label}!`,
+      })
       await refreshMine()
     } catch (err) {
       setFeedback({ type: 'error', text: err.message || 'Could not submit prediction' })
+      await refreshMine()
     } finally {
       setSubmitting(false)
     }
   }
-
-  const openOvers = []
-  for (let o = firstOpenOver; o <= oversLimit; o++) openOvers.push(o)
 
   return (
     <div className="grid-2">
       <div className="card">
         <div className="panel-heading">
           <div>
-            <h2>Predict runs in an over</h2>
+            <h2>Predict the next over</h2>
             <p className="panel-sub">10 pts exact · 3 pts adjacent · Locked once the over starts</p>
           </div>
         </div>
@@ -94,22 +114,8 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
 
         <form onSubmit={handleSubmit}>
           <div className="field-row">
-            <label htmlFor="pred-over-select" className="panel-sub">
-              Target over (Innings {currentInnings})
-            </label>
-            <select
-              id="pred-over-select"
-              className="select-input"
-              value={effectiveTargetOver}
-              onChange={(e) => setTargetOver(Number(e.target.value))}
-              disabled={openOvers.length === 0}
-            >
-              {openOvers.map((o) => (
-                <option key={o} value={o}>
-                  Over {o}
-                </option>
-              ))}
-            </select>
+            <span className="panel-sub">Open window</span>
+            <strong>{allowed ? allowed.label : 'Closed (final over of match)'}</strong>
           </div>
 
           <div className="bucket-grid" role="radiogroup" aria-label="Runs bucket">
@@ -123,6 +129,7 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
                   aria-checked={selected}
                   className={`bucket-btn ${selected ? 'selected' : ''}`}
                   onClick={() => setSelectedBucket(b.value)}
+                  disabled={!allowed || alreadyPredicted}
                 >
                   <span className="bucket-range">{b.value}</span>
                   <span className="bucket-hint">{b.hint}</span>
@@ -136,13 +143,15 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
               type="submit"
               className="btn btn-primary"
               style={{ width: '100%' }}
-              disabled={submitting || alreadyPredicted || openOvers.length === 0}
+              disabled={submitting || !allowed || alreadyPredicted}
             >
-              {alreadyPredicted
-                ? `Already predicted Over ${effectiveTargetOver}`
-                : submitting
-                  ? 'Submitting…'
-                  : `Lock "${selectedBucket}" for Over ${effectiveTargetOver}`}
+              {!allowed
+                ? 'Waiting for next match…'
+                : alreadyPredicted
+                  ? `Already predicted ${allowed.label}`
+                  : submitting
+                    ? 'Submitting…'
+                    : `Lock "${selectedBucket}" for ${allowed.label}`}
             </button>
           ) : (
             <button type="button" className="btn btn-primary" style={{ width: '100%' }} onClick={onRequireAuth}>
@@ -154,11 +163,11 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
         {user && (
           <div style={{ marginTop: 18 }}>
             <h3 style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-              Your predictions
+              Your predictions (current match)
             </h3>
             {visiblePredictions.length === 0 ? (
               <p className="panel-sub" style={{ marginTop: 6 }}>
-                You haven&apos;t made any predictions for this match yet.
+                You haven&apos;t made any predictions in this match cycle yet.
               </p>
             ) : (
               <ul className="pred-list">
@@ -194,7 +203,7 @@ export function PredictionsPanel({ matchId, match, scoreboard, leaderboard, toke
         <div className="panel-heading">
           <div>
             <h2>Live leaderboard</h2>
-            <p className="panel-sub">Updates automatically after every over</p>
+            <p className="panel-sub">Cumulative across cycles · Updates after every over</p>
           </div>
         </div>
 
