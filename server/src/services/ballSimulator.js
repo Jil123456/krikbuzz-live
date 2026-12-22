@@ -20,6 +20,7 @@ const MAX_WICKETS = 10;
 // In-process per-match mutex so concurrent simulator ticks & admin calls never race on seq.
 const matchLocks = new Map();
 let demoTimer = null;
+let demoStopped = false;
 
 function withMatchLock(matchId, fn) {
   const prev = matchLocks.get(matchId) || Promise.resolve();
@@ -382,29 +383,37 @@ async function recordNextBall(matchId, { loop = false } = {}) {
 function startDemoSimulator(intervalMs = Number(process.env.SIM_INTERVAL_MS) || DEFAULT_SIM_INTERVAL_MS) {
   if (demoTimer) return;
 
-  let inFlight = false;
+  demoStopped = false;
+  const scheduleNext = (delayMs) => {
+    if (demoStopped) return;
+    demoTimer = setTimeout(tick, delayMs);
+    if (typeof demoTimer.unref === 'function') {
+      demoTimer.unref();
+    }
+  };
+
   const tick = async () => {
-    if (inFlight) return;
-    inFlight = true;
+    const startedAt = Date.now();
     try {
       await recordNextBall('demo', { loop: true });
     } catch (err) {
       console.error('Demo simulator tick failed:', err.message);
     } finally {
-      inFlight = false;
+      // Drift-compensated sequential scheduling: never overlaps AND never skips an entire tick
+      // if a remote DB write briefly takes longer than intervalMs.
+      const elapsedMs = Date.now() - startedAt;
+      scheduleNext(Math.max(0, intervalMs - elapsedMs));
     }
   };
 
-  demoTimer = setInterval(tick, intervalMs);
-  if (typeof demoTimer.unref === 'function') {
-    demoTimer.unref();
-  }
+  scheduleNext(intervalMs);
   console.log(`Demo ball simulator started (every ${intervalMs}ms)`);
 }
 
 function stopDemoSimulator() {
+  demoStopped = true;
   if (demoTimer) {
-    clearInterval(demoTimer);
+    clearTimeout(demoTimer);
     demoTimer = null;
   }
 }

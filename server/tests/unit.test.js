@@ -947,6 +947,24 @@ test('instant template commentary builds from ball data and handles slow/failing
     assert.equal(dbUpdates.length, 1);
     assert.equal(dbUpdates[0].seq, 12);
     assert.equal(dbUpdates[0].commentary, 'Cracking drive through extra cover!');
+
+    // 6. LLM returning JSON wrapper {"text": "..."} is cleanly unwrapped to plain text
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: '{"text": "Driven brilliantly for four runs!"}' } }],
+      }),
+    });
+    const jsonRes = await generateAndPersistCommentary(
+      'comm-test',
+      { seq: 13, over: 3, ballInOver: 1, innings: 1, batter: 'D. Warner', bowler: 'J. Bumrah', runsOffBat: 4, extras: 0, extraType: null, totalRuns: 4, isWicket: false, commentary: 'Template 13' },
+      { skipThrottle: true, timeoutMs: 2000 }
+    );
+    assert.equal(jsonRes.upgraded, true);
+    assert.equal(jsonRes.commentary, 'Driven brilliantly for four runs!');
+    assert.equal(dbUpdates.length, 2);
+    assert.equal(dbUpdates[1].commentary, 'Driven brilliantly for four runs!');
   } finally {
     global.fetch = origFetch;
     db.query = origQuery;

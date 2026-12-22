@@ -350,11 +350,10 @@ export function useMatchSocket(matchId, reloadKey = 0) {
 
         const recentBalls = Array.isArray(matchData.recentBalls) ? matchData.recentBalls : []
         const latestSeq = recentBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
-        lastSeqRef.current = Math.max(
-          lastSeqRef.current,
-          latestSeq,
-          Number(matchData.scoreboard?.lastSeq || 0)
-        )
+        // Trust the server's actual sequence on hydration so a stale localStorage cursor
+        // (e.g. after a DB reset or testing) can never freeze or skip live deliveries.
+        const serverSeq = Math.max(latestSeq, Number(matchData.scoreboard?.lastSeq || 0))
+        lastSeqRef.current = serverSeq
         setBalls(recentBalls.slice(-MAX_BALLS_KEPT))
         writeLastSeq(matchId, lastSeqRef.current)
         writeCachedSnapshot(matchId, {

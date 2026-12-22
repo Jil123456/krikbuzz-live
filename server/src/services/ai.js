@@ -262,6 +262,38 @@ function withTimeout(promise, ms) {
   });
 }
 
+function sanitizeCommentaryLine(raw) {
+  if (typeof raw !== 'string') return '';
+  let text = raw.trim();
+  if (!text) return '';
+
+  // Strip markdown code fences if the model wrapped its reply.
+  text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
+  // Unwrap JSON objects like {"text": "..."} or {"commentary": "..."}.
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(text);
+      const extracted = parsed?.text || parsed?.commentary || parsed?.line || parsed?.message || '';
+      text = typeof extracted === 'string' ? extracted.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  // Collapse whitespace and strip wrapping quotes.
+  text = text.replace(/\s+/g, ' ').trim();
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    text = text.slice(1, -1).trim();
+  }
+
+  // Reject leftover JSON/markup or empty fragments so template commentary stays clean.
+  if (text.length < 5 || text.startsWith('{') || text.startsWith('[')) {
+    return '';
+  }
+  return text;
+}
+
 async function generateAiCommentaryUpgrade(ball, { timeoutMs = COMMENTARY_TIMEOUT_MS, skipThrottle = false } = {}) {
   const fallback = ball.commentary || buildFallbackCommentary(ball);
   if (!(process.env.LLM_API_KEY || '').trim()) {
@@ -304,13 +336,13 @@ async function generateAiCommentaryUpgrade(ball, { timeoutMs = COMMENTARY_TIMEOU
   try {
     const line = await withTimeout(
       callLlm(
-        'You are a concise cricket commentator. Write exactly ONE exciting sentence describing ONLY the delivery in the JSON data. Never invent player stats, records, venue details, or events not in the data.',
+        'You are a concise cricket commentator. Reply with plain text ONLY (no JSON, no quotes, no markdown). Write exactly ONE exciting sentence describing ONLY the delivery in the JSON data. Never invent player stats, records, venue details, or events not in the data.',
         JSON.stringify(facts),
         { maxTokens: 60, temperature: 0.4, timeoutMs }
       ),
       timeoutMs
     );
-    const cleaned = line ? line.replace(/\s+/g, ' ').trim() : '';
+    const cleaned = sanitizeCommentaryLine(line);
     if (!cleaned) {
       return { commentary: fallback, upgraded: false, reason: 'empty' };
     }
