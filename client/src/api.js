@@ -21,10 +21,10 @@ export function buildWsUrl(matchId, since = 0) {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     base = `${protocol}//${window.location.host}/ws`
   }
-  const params = new URLSearchParams({
-    matchId,
-    since: String(Math.max(0, Number(since) || 0)),
-  })
+  const params = new URLSearchParams({ matchId })
+  if (since !== null && since !== undefined && since !== '') {
+    params.set('since', String(Math.max(0, Number(since) || 0)))
+  }
   return `${base}?${params.toString()}`
 }
 

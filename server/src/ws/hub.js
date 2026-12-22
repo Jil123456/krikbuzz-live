@@ -1,5 +1,5 @@
 const { WebSocketServer, WebSocket } = require('ws');
-const { query } = require('../db');
+const db = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('../services/scoreboard');
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -34,7 +34,7 @@ function safeSend(ws, data) {
 /**
  * Broadcasts a live ball message to all clients subscribed to matchId.
  * Serializes once per ball for fast fan-out. Clients currently finishing
- * reconnect replay buffer live balls so strict ordering is preserved.
+ * initial snapshot or reconnect replay buffer live balls so strict ordering is preserved.
  */
 function broadcastBall(matchId, ballMessage) {
   const room = rooms.get(matchId);
@@ -77,9 +77,55 @@ function getClientCount(matchId) {
   return room ? room.size : 0;
 }
 
+function drainBuffer(ws) {
+  ws._buffer.sort((a, b) => a.seq - b.seq);
+  for (const item of ws._buffer) {
+    if (item.seq > ws._lastSentSeq) {
+      ws._lastSentSeq = item.seq;
+      safeSend(ws, item.payload);
+    }
+  }
+  ws._buffer = [];
+  ws._replaying = false;
+}
+
+async function sendSnapshotThenLive(ws, matchId) {
+  try {
+    const matchRes = await db.query('SELECT * FROM matches WHERE id = $1', [matchId]);
+    if (ws.readyState !== WebSocket.OPEN) return;
+
+    const matchRow = matchRes.rows[0];
+    if (matchRow) {
+      const cycleBallsRes = await db.query(
+        `SELECT * FROM balls
+         WHERE match_id = $1 AND seq > $2
+         ORDER BY seq ASC`,
+        [matchId, Number(matchRow.cycle_start_seq || 0)]
+      );
+      if (ws.readyState !== WebSocket.OPEN) return;
+
+      const scoreboard = computeScoreboard(cycleBallsRes.rows, matchRow);
+      ws._lastSentSeq = Math.max(ws._lastSentSeq, Number(scoreboard.lastSeq || 0));
+      safeSend(
+        ws,
+        JSON.stringify({
+          type: 'snapshot',
+          match: formatMatch(matchRow),
+          scoreboard,
+        })
+      );
+    }
+
+    drainBuffer(ws);
+  } catch (err) {
+    console.error('WebSocket snapshot error:', err.message);
+    drainBuffer(ws);
+  }
+}
+
 async function replayMissedBalls(ws, matchId, sinceSeq) {
   try {
-    const ballsResult = await query(
+    const ballsResult = await db.query(
       `SELECT id, match_id, seq, innings, over_num, ball_in_over, is_legal,
               runs_off_bat, extras, extra_type, total_runs, is_wicket,
               wicket_type, dismissed_batter, batter, bowler, commentary, created_at
@@ -101,40 +147,7 @@ async function replayMissedBalls(ws, matchId, sinceSeq) {
     }
 
     // 2. Drain any live balls that arrived during the DB query, deduplicating by seq.
-    ws._buffer.sort((a, b) => a.seq - b.seq);
-    for (const item of ws._buffer) {
-      if (item.seq > ws._lastSentSeq) {
-        ws._lastSentSeq = item.seq;
-        safeSend(ws, item.payload);
-      }
-    }
-    ws._buffer = [];
-    ws._replaying = false;
-
-    // 3. Send a lightweight scoreboard snapshot when no since cursor was requested
-    // so fresh UI clients immediately know the score even between deliveries.
-    if (sinceSeq === 0 && ws.readyState === WebSocket.OPEN) {
-      const matchRes = await query('SELECT * FROM matches WHERE id = $1', [matchId]);
-      if (matchRes.rows[0] && ws.readyState === WebSocket.OPEN) {
-        const matchRow = matchRes.rows[0];
-        const cycleBallsRes = await query(
-          `SELECT * FROM balls
-           WHERE match_id = $1 AND seq > $2
-           ORDER BY seq ASC`,
-          [matchId, Number(matchRow.cycle_start_seq || 0)]
-        );
-        if (ws.readyState === WebSocket.OPEN) {
-          safeSend(
-            ws,
-            JSON.stringify({
-              type: 'snapshot',
-              match: formatMatch(matchRow),
-              scoreboard: computeScoreboard(cycleBallsRes.rows, matchRow),
-            })
-          );
-        }
-      }
-    }
+    drainBuffer(ws);
   } catch (err) {
     console.error('WebSocket replay error:', err.message);
     ws._replaying = false;
@@ -150,17 +163,26 @@ function attachWsHub(server) {
     const reqUrl = new URL(req.url || '/ws', 'http://localhost');
     const matchId = (reqUrl.searchParams.get('matchId') || '').trim();
     const rawSince = reqUrl.searchParams.get('since');
-    const parsedSince = rawSince !== null && rawSince !== '' ? Number(rawSince) : 0;
-    const sinceSeq = Number.isInteger(parsedSince) && parsedSince >= 0 ? parsedSince : 0;
+    const hasSince = rawSince !== null && rawSince.trim() !== '';
 
     if (!matchId) {
       ws.close(1008, 'matchId query parameter is required');
       return;
     }
 
+    let sinceSeq = 0;
+    if (hasSince) {
+      const parsedSince = Number(rawSince);
+      if (!Number.isInteger(parsedSince) || parsedSince < 0) {
+        ws.close(1008, 'since query parameter must be a non-negative integer');
+        return;
+      }
+      sinceSeq = parsedSince;
+    }
+
     ws.isAlive = true;
     ws._matchId = matchId;
-    ws._lastSentSeq = sinceSeq;
+    ws._lastSentSeq = hasSince ? sinceSeq : 0;
     ws._replaying = true;
     ws._buffer = [];
 
@@ -179,7 +201,11 @@ function attachWsHub(server) {
       removeClient(matchId, ws);
     });
 
-    replayMissedBalls(ws, matchId, sinceSeq);
+    if (hasSince) {
+      replayMissedBalls(ws, matchId, sinceSeq);
+    } else {
+      sendSnapshotThenLive(ws, matchId);
+    }
   });
 
   heartbeatTimer = setInterval(() => {

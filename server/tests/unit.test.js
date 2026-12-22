@@ -1,6 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
+const WebSocket = require('ws');
 
+const db = require('../src/db');
+const { attachWsHub, closeWsHub, broadcastBall } = require('../src/ws/hub');
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
 const { getCurrentParticipants } = require('../src/services/ballSimulator');
 const {
@@ -267,5 +271,75 @@ test('Ask the match handles "who win the match" accurately for live and complete
     assert.match(doneAns.answer, /IND won by 2 runs/i);
   } finally {
     if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+  }
+});
+
+test('WebSocket skips replay when since is missing/empty and replays cleanly when since is given', async () => {
+  const origQuery = db.query;
+  const ballRows = [
+    { id: 1, match_id: 'demo', seq: 1, innings: 1, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 4, extras: 0, extra_type: null, total_runs: 4, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc', commentary: null, created_at: new Date() },
+    { id: 2, match_id: 'demo', seq: 2, innings: 1, over_num: 1, ball_in_over: 2, is_legal: true, runs_off_bat: 1, extras: 0, extra_type: null, total_runs: 1, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc', commentary: null, created_at: new Date() },
+    { id: 3, match_id: 'demo', seq: 3, innings: 1, over_num: 1, ball_in_over: 3, is_legal: true, runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'Y. Jaiswal', bowler: 'M. Starc', commentary: null, created_at: new Date() },
+  ];
+  const matchRow = {
+    id: 'demo', title: 'IND vs AUS', team_a: 'IND', team_b: 'AUS', status: 'live',
+    overs_limit: 20, current_innings: 1, batting_team: 'IND', bowling_team: 'AUS',
+    cycle_start_seq: 0, created_at: new Date(), updated_at: new Date(),
+  };
+
+  let triggerMidReplay = null;
+  db.query = async (sql, params) => {
+    if (sql.includes('FROM matches')) return { rows: [matchRow] };
+    if (sql.includes('seq > $2')) {
+      if (triggerMidReplay) {
+        const fn = triggerMidReplay;
+        triggerMidReplay = null;
+        fn();
+      }
+      return { rows: ballRows.filter((b) => b.seq > Number(params[1])) };
+    }
+    return { rows: [] };
+  };
+
+  const server = http.createServer();
+  attachWsHub(server);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const wsBase = `ws://127.0.0.1:${server.address().port}/ws`;
+
+  const collectMessages = (url, waitMs = 150) =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      const msgs = [];
+      ws.on('message', (raw) => msgs.push(JSON.parse(raw.toString())));
+      ws.once('error', reject);
+      ws.once('open', () => setTimeout(() => { ws.close(); resolve(msgs); }, waitMs));
+    });
+
+  try {
+    // 1. Missing since -> snapshot only, NO historical balls
+    const missingSince = await collectMessages(`${wsBase}?matchId=demo`);
+    assert.equal(missingSince.filter((m) => m.type === 'snapshot').length, 1);
+    assert.equal(missingSince.filter((m) => m.type === 'ball').length, 0);
+
+    // 2. Empty since= -> snapshot only, NO historical balls
+    const emptySince = await collectMessages(`${wsBase}?matchId=demo&since=`);
+    assert.equal(emptySince.filter((m) => m.type === 'snapshot').length, 1);
+    assert.equal(emptySince.filter((m) => m.type === 'ball').length, 0);
+
+    // 3. Explicit since=0 -> replays all 3 balls in order
+    const replayAll = await collectMessages(`${wsBase}?matchId=demo&since=0`);
+    assert.deepEqual(replayAll.filter((m) => m.type === 'ball').map((m) => m.seq), [1, 2, 3]);
+
+    // 4. Explicit since=1 with concurrent live ball 3 & 4 arriving during query -> ordered, no dupes
+    triggerMidReplay = () => {
+      broadcastBall('demo', { type: 'ball', seq: 3 });
+      broadcastBall('demo', { type: 'ball', seq: 4 });
+    };
+    const raceMsgs = await collectMessages(`${wsBase}?matchId=demo&since=1`);
+    assert.deepEqual(raceMsgs.filter((m) => m.type === 'ball').map((m) => m.seq), [2, 3, 4]);
+  } finally {
+    closeWsHub();
+    server.close();
+    db.query = origQuery;
   }
 });
