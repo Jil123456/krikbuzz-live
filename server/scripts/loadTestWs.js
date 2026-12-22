@@ -28,6 +28,7 @@ function openClient(idx) {
     const url = `${wsUrlBase}?matchId=${encodeURIComponent(matchId)}`;
     const ws = new WebSocket(url);
     const balls = [];
+    const state = { idx, ws, balls, snapshotSeq: null };
     const timer = setTimeout(() => {
       ws.terminate();
       reject(new Error(`client #${idx} open timeout`));
@@ -36,7 +37,9 @@ function openClient(idx) {
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
-        if (msg.type === 'ball') {
+        if (msg.type === 'snapshot' && msg.scoreboard) {
+          state.snapshotSeq = Number(msg.scoreboard.lastSeq || 0);
+        } else if (msg.type === 'ball') {
           balls.push({ seq: Number(msg.seq), receivedAt: Date.now() });
         }
       } catch {
@@ -46,7 +49,7 @@ function openClient(idx) {
 
     ws.once('open', () => {
       clearTimeout(timer);
-      resolve({ idx, ws, balls });
+      resolve(state);
     });
     ws.once('error', (err) => {
       clearTimeout(timer);
@@ -65,13 +68,28 @@ function openClient(idx) {
 
   try {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !clients.every((c) => c.balls.length >= targetBalls)) {
+
+    // Wait for every client's initial snapshot so we measure strictly from the first ball
+    // bowled AFTER all clients are connected (avoids false positives on the boundary ball).
+    while (Date.now() < deadline && !clients.every((c) => c.snapshotSeq !== null)) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const maxSnapshotSeq = Math.max(...clients.map((c) => c.snapshotSeq ?? 0));
+    const startSeq = maxSnapshotSeq + 1;
+    const expectedSeqs = Array.from({ length: targetBalls }, (_, i) => startSeq + i);
+    const endSeq = expectedSeqs[expectedSeqs.length - 1];
+
+    while (
+      Date.now() < deadline &&
+      !clients.every((c) => c.balls.some((b) => b.seq >= endSeq))
+    ) {
       await new Promise((r) => setTimeout(r, 100));
     }
 
-    const refSeqs = clients[0].balls.slice(0, targetBalls).map((b) => b.seq);
-    if (refSeqs.length < targetBalls) {
-      throw new Error(`Timed out waiting for ${targetBalls} balls (client #1 received ${refSeqs.length})`);
+    const refSeqs = expectedSeqs;
+    if (!clients.some((c) => c.balls.some((b) => b.seq >= endSeq))) {
+      const maxGot = Math.max(0, ...clients.flatMap((c) => c.balls.map((b) => b.seq)));
+      throw new Error(`Timed out waiting for seq ${endSeq} (highest received: ${maxGot})`);
     }
 
     let missedCount = 0;
@@ -104,6 +122,7 @@ function openClient(idx) {
     console.log('--- Load Test Report ---');
     console.log(`URL:            ${wsUrlBase}?matchId=${matchId}`);
     console.log(`Clients:        ${clients.length}/${numClients}`);
+    console.log(`After snapshot: #${maxSnapshotSeq} (checked next ${targetBalls} balls)`);
     console.log(`Ball sequences: [${refSeqs.join(', ')}]`);
     console.log(`Missed balls:   ${missedCount}`);
     console.log(`Duplicate balls:${dupCount}`);
