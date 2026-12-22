@@ -230,6 +230,9 @@ function buildFallbackCommentary(ball) {
   const scoreTag = sb ? ` (${sb.battingTeam} ${sb.runs}/${sb.wickets})` : '';
 
   if (ball.isWicket) {
+    if (ball.wicketType === 'run out') {
+      return `WICKET at ${label}! ${ball.dismissedBatter || ball.batter} is run out (bowler ${ball.bowler}).${scoreTag}`;
+    }
     const how = ball.wicketType ? ` (${ball.wicketType})` : '';
     return `WICKET at ${label}! ${ball.bowler} dismisses ${ball.dismissedBatter || ball.batter}${how}.${scoreTag}`;
   }

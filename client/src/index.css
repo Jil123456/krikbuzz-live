@@ -464,6 +464,7 @@ button:disabled {
 .ball-chip.six { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(16, 185, 129, 0.45); }
 .ball-chip.wicket { background: var(--crimson-soft); color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }
 .ball-chip.extra { background: var(--amber-soft); color: var(--amber); border-color: rgba(245, 158, 11, 0.4); }
+.ball-chip.empty { background: transparent; border: 1px dashed var(--border-strong); opacity: 0.45; }
 
 /* Tabs */
 .tabs-bar {

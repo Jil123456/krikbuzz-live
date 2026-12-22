@@ -249,9 +249,12 @@ export function useMatchSocket(matchId, reloadKey = 0) {
           })
 
           if (wasNewLive && msg.isWicket) {
+            const dismissalText = msg.wicketType === 'run out'
+              ? `WICKET! ${msg.dismissedBatter || msg.batter} (run out) — bowler ${msg.bowler}`
+              : `WICKET! ${msg.dismissedBatter || msg.batter} (${msg.wicketType || 'out'}) — bowled by ${msg.bowler}`
             setWicketAlert({
               seq,
-              text: `WICKET! ${msg.dismissedBatter || msg.batter} (${msg.wicketType || 'out'}) — bowled by ${msg.bowler}`,
+              text: dismissalText,
             })
             if (
               typeof window !== 'undefined' &&

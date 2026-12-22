@@ -29,7 +29,7 @@ export function BallFeed({ balls, scoreboard }) {
 
       {reversed.length === 0 ? (
         <div className="empty-state">
-          No deliveries yet for this match. The live simulator bowls a ball every ~2.5 seconds.
+          No deliveries yet for this match. The live simulator bowls a ball every ~1.5 seconds.
         </div>
       ) : (
         <ol className="feed-list" aria-label="Ball by ball feed">

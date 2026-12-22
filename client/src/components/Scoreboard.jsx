@@ -26,11 +26,23 @@ export function Scoreboard({
     )
   }
 
-  const recentBalls = balls.slice(-8)
   const label = CONNECTION_LABELS[connectionState] || 'Live'
   const firstInningsDone = scoreboard.innings === 2
   const cycleStartSeq = Number(scoreboard.cycleStartSeq ?? match.cycleStartSeq ?? 0)
   const matchBallCount = Math.max(0, Number(scoreboard.lastSeq || 0) - cycleStartSeq)
+
+  // Group deliveries for the latest over in the current innings so all 6 legal balls
+  // (including ball 6 when the scoreboard reads N.0) are always clearly visible on the board.
+  const activeInningsBalls = balls.filter((b) => Number(b.innings) === Number(scoreboard.innings))
+  const latestOverNum = activeInningsBalls.reduce((max, b) => Math.max(max, Number(b.over) || 0), 0)
+  const currentOverBalls = latestOverNum > 0
+    ? activeInningsBalls.filter((b) => Number(b.over) === latestOverNum)
+    : []
+  const legalInLatestOver = currentOverBalls.filter((b) => b.isLegal).length
+  const remainingSlots = latestOverNum > 0 ? Math.max(0, 6 - legalInLatestOver) : 6
+  const overLabelText = latestOverNum > 0
+    ? `Over ${latestOverNum} (${Math.min(6, legalInLatestOver)}/6):`
+    : 'This over:'
 
   return (
     <section className="scoreboard-card" aria-label="Live scoreboard">
@@ -78,6 +90,9 @@ export function Scoreboard({
             </span>
             <span className="score-overs">
               ({scoreboard.overs} / {scoreboard.oversLimit} ov)
+              {scoreboard.legalBalls > 0 && scoreboard.ballsInCurrentOver === 0
+                ? ' · 6/6 balls'
+                : ''}
             </span>
           </div>
         </div>
@@ -143,25 +158,34 @@ export function Scoreboard({
       )}
 
       <div className="recent-strip">
-        <div className="recent-balls" aria-label="Recent deliveries">
-          <span className="recent-label">Recent:</span>
-          {recentBalls.length === 0 ? (
+        <div className="recent-balls" aria-label={overLabelText}>
+          <span className="recent-label">{overLabelText}</span>
+          {currentOverBalls.length === 0 ? (
             <span className="panel-sub">Waiting for first ball…</span>
           ) : (
-            recentBalls.map((ball) => {
-              const info = getBallChipInfo(ball)
-              const overLabel = formatBallOverLabel(ball)
-              return (
+            <>
+              {currentOverBalls.map((ball) => {
+                const info = getBallChipInfo(ball)
+                const overLabel = formatBallOverLabel(ball)
+                return (
+                  <span
+                    key={ball.seq}
+                    className={`ball-chip ${info.cls}`}
+                    title={`Ball ${overLabel} — ${info.desc}`}
+                    aria-label={`Ball ${overLabel}: ${info.desc}`}
+                  >
+                    {info.label}
+                  </span>
+                )
+              })}
+              {Array.from({ length: remainingSlots }, (_, idx) => (
                 <span
-                  key={ball.seq}
-                  className={`ball-chip ${info.cls}`}
-                  title={`Over ${overLabel} — ${info.desc}`}
-                  aria-label={`Over ${overLabel}: ${info.desc}`}
-                >
-                  {info.label}
-                </span>
-              )
-            })
+                  key={`slot-${latestOverNum}-${idx}`}
+                  className="ball-chip empty"
+                  aria-hidden="true"
+                />
+              ))}
+            </>
           )}
         </div>
         <span className="panel-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>

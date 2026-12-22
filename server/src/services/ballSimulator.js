@@ -14,7 +14,7 @@ const { getLineup } = require('./lineups');
 
 const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'caught', 'run out', 'stumped'];
 
-const DEFAULT_SIM_INTERVAL_MS = 2500;
+const DEFAULT_SIM_INTERVAL_MS = 1500;
 const MAX_WICKETS = 10;
 
 // In-process per-match mutex so concurrent simulator ticks & admin calls never race on seq.
