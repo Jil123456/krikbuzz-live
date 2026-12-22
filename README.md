@@ -18,7 +18,7 @@ React + Vite client (mobile-first)
   └── WebSocket (/ws?matchId=&since=) ─► WS Hub (room fan-out + race-free replay buffer)
                                             ▲
                                             │
-Ball Simulator (demo, every 2.5s) ──────────┼─► PostgreSQL (users, matches, balls, predictions, chat_messages)
+Ball Simulator (demo, every 1.5s) ──────────┼─► PostgreSQL (users, matches, balls, predictions, chat_messages)
                                             └─► Async AI service (commentary, moderation, grounded Q&A)
 ```
 
@@ -32,7 +32,7 @@ Copy `server/.env.example` to `server/.env` and fill in:
 - `LLM_API_KEY` *(optional)* — Gemini (`AIza...`), Groq (`gsk_...`), OpenRouter (`sk-or-...`), or OpenAI (`sk-...`). If omitted, the server uses deterministic grounded fallbacks.
 - `MODERATION_LLM_API_KEY` *(optional)* — dedicated LLM key for chat moderation with its own rate-limit cooldown (falls back to `LLM_API_KEY`). Optional overrides: `MODERATION_LLM_PROVIDER`, `MODERATION_LLM_MODEL`, `MODERATION_LLM_BASE_URL`.
 - `PORT` *(optional)* — defaults to `4000`
-- `SIM_INTERVAL_MS` *(optional)* — demo ball interval in ms (defaults to `2500`)
+- `SIM_INTERVAL_MS` *(optional)* — demo ball interval in ms (defaults to `1500`)
 - `DISABLE_SIMULATOR` *(optional)* — set to `true` to disable the background demo loop
 
 ### 2. Initialize the database
@@ -66,7 +66,7 @@ npm --prefix server install
 npm --prefix server run db:init
 npm --prefix server start
 ```
-The client automatically switches to `wss://` when served over `https://`. *(If deploying `client/` separately on Vercel/Netlify, set `VITE_API_URL`, `VITE_WS_URL` on the client and `CORS_ORIGIN` on the server.)*
+The client automatically switches to `wss://` when served over `https://` and includes a full-page `/login` and `/signup` auth wall (the dashboard and WebSocket only open after login; `client/vercel.json` rewrites SPA routes to `index.html`). *(If deploying `client/` separately on Vercel/Netlify, set `VITE_API_URL`, `VITE_WS_URL` on the client and `CORS_ORIGIN` on the server.)*
 
 ## API & WebSocket contract
 
@@ -82,8 +82,8 @@ The client automatically switches to `wss://` when served over `https://`. *(If 
 | `POST /api/matches/:id/simulate` | Admin | Records and broadcasts one delivery (`403` for `fan`) |
 | `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`). Accepts **only the next over** (final over of innings 1 → innings 2 over 1; completed match → next loop innings 1 over 1), checked atomically with `FOR UPDATE`; scoped by match `cycle` (`cycle_start_seq`); one per fan per cycle/innings/over (`409`) |
 | `GET /api/matches/:id/predictions/me` | Bearer | Caller's predictions & awarded points for the active cycle (or upcoming loop cycle when `completed`) |
-| `GET /api/matches/:id/leaderboard` | Public | Cumulative ranked fan scores across cycles (`10` exact, `3` adjacent, `0` miss) |
-| `GET /api/matches/:id/chat?limit=50` | Public | Recent fan chat history |
+| `GET /api/matches/:id/leaderboard` | Public | Ranked fan scores for the **current match cycle** (`10` exact, `3` adjacent, `0` miss). Pass `?cycle=previous` for the previous match cycle's final leaderboard. |
+| `GET /api/matches/:id/chat?limit=50` | Public | Recent fan chat history for the **current match cycle** (`chat_messages.cycle`) |
 | `POST /api/matches/:id/chat` | Bearer | Rate-limited (`5 / 10s` → `429`), AI-moderated with an isolated cooldown & optional `MODERATION_LLM_API_KEY` (`422` on abuse, never stored), broadcast live |
 | `POST /api/matches/:id/ask` | Public | Grounded Q&A `{ question }` → `{ answer, source }` (resolves player aliases/surnames & team lineups, computes answer in code first, only keeps LLM rephrasing if all names/numbers match; rate-limited `10/min` per IP) |
 | `WS /ws?matchId=<id>&since=<seq>` | Public | Live `ball`, `commentary`, `chat`, `leaderboard`, `summary`, and `snapshot` messages. Omitting `since` sends snapshot + live balls only; passing `since` (including `0`) replays every ball with `seq > since` in order with no duplicates. |
