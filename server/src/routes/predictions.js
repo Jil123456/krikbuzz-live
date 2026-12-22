@@ -51,11 +51,12 @@ router.post('/predictions', requireAuth, async (req, res) => {
   }
 
   try {
+    const cycle = Number(match.cycle_start_seq || 0);
     const insertRes = await query(
-      `INSERT INTO predictions (match_id, user_id, innings, over_num, bucket)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, match_id, user_id, innings, over_num, bucket, points_awarded, created_at`,
-      [matchId, req.user.id, innings, overNum, bucket]
+      `INSERT INTO predictions (match_id, user_id, cycle, innings, over_num, bucket)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, match_id, user_id, cycle, innings, over_num, bucket, points_awarded, created_at`,
+      [matchId, req.user.id, cycle, innings, overNum, bucket]
     );
     const row = insertRes.rows[0];
     return res.status(201).json({
@@ -63,6 +64,7 @@ router.post('/predictions', requireAuth, async (req, res) => {
         id: Number(row.id),
         matchId: row.match_id,
         userId: Number(row.user_id),
+        cycle: Number(row.cycle),
         innings: Number(row.innings),
         over: Number(row.over_num),
         bucket: row.bucket,
@@ -80,20 +82,22 @@ router.post('/predictions', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/matches/:id/predictions/me — authenticated user's predictions for this match
+// GET /api/matches/:id/predictions/me — authenticated user's predictions for the current cycle
 router.get('/predictions/me', requireAuth, async (req, res) => {
   const matchId = req.params.id;
-  const matchRes = await query('SELECT id FROM matches WHERE id = $1', [matchId]);
-  if (matchRes.rows.length === 0) {
+  const matchRes = await query('SELECT id, cycle_start_seq FROM matches WHERE id = $1', [matchId]);
+  const match = matchRes.rows[0];
+  if (!match) {
     return res.status(404).json({ error: 'Match not found' });
   }
 
+  const cycle = Number(match.cycle_start_seq || 0);
   const result = await query(
-    `SELECT id, match_id, user_id, innings, over_num, bucket, points_awarded, created_at
+    `SELECT id, match_id, user_id, cycle, innings, over_num, bucket, points_awarded, created_at
      FROM predictions
-     WHERE match_id = $1 AND user_id = $2
+     WHERE match_id = $1 AND user_id = $2 AND cycle = $3
      ORDER BY innings ASC, over_num ASC`,
-    [matchId, req.user.id]
+    [matchId, req.user.id, cycle]
   );
 
   return res.json({
@@ -101,6 +105,7 @@ router.get('/predictions/me', requireAuth, async (req, res) => {
       id: Number(row.id),
       matchId: row.match_id,
       userId: Number(row.user_id),
+      cycle: Number(row.cycle),
       innings: Number(row.innings),
       over: Number(row.over_num),
       bucket: row.bucket,

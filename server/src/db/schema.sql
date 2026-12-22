@@ -66,21 +66,53 @@ CREATE INDEX IF NOT EXISTS idx_balls_match_innings_over
   ON balls (match_id, innings, over_num, seq);
 
 -- M4: Over run-bucket predictions & leaderboard scoring
--- One prediction per fan per over per innings; points_awarded is NULL until scored.
+-- One prediction per fan per over per innings per cycle; points_awarded is NULL until scored.
+-- cycle matches matches.cycle_start_seq so the demo match can loop forever without collisions.
 CREATE TABLE IF NOT EXISTS predictions (
   id             BIGSERIAL PRIMARY KEY,
   match_id       TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
   user_id        INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  cycle          INT NOT NULL DEFAULT 0 CHECK (cycle >= 0),
   innings        INT NOT NULL CHECK (innings IN (1, 2)),
   over_num       INT NOT NULL CHECK (over_num >= 1),
   bucket         TEXT NOT NULL CHECK (bucket IN ('0-5', '6-10', '11+')),
   points_awarded INT NULL CHECK (points_awarded IN (0, 3, 10)),
-  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (match_id, user_id, innings, over_num)
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Idempotent migration for existing databases created before predictions.cycle
+ALTER TABLE predictions
+  ADD COLUMN IF NOT EXISTS cycle INT NOT NULL DEFAULT 0;
+
+-- Drop the old 4-column unique constraint (by real pg_constraint lookup, safe to re-run)
+DO $$
+DECLARE
+  c_name TEXT;
+BEGIN
+  FOR c_name IN
+    SELECT con.conname
+    FROM pg_constraint con
+    JOIN pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE rel.relname = 'predictions'
+      AND nsp.nspname = current_schema()
+      AND con.contype = 'u'
+      AND (
+        SELECT array_agg(att.attname::TEXT ORDER BY att.attname)
+        FROM unnest(con.conkey) AS k(attnum)
+        JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = k.attnum
+      ) = ARRAY['innings', 'match_id', 'over_num', 'user_id']
+  LOOP
+    EXECUTE format('ALTER TABLE predictions DROP CONSTRAINT IF EXISTS %I', c_name);
+  END LOOP;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_predictions_unique_cycle
+  ON predictions (match_id, user_id, cycle, innings, over_num);
+
+DROP INDEX IF EXISTS idx_predictions_match_over;
 CREATE INDEX IF NOT EXISTS idx_predictions_match_over
-  ON predictions (match_id, innings, over_num);
+  ON predictions (match_id, cycle, innings, over_num);
 
 CREATE INDEX IF NOT EXISTS idx_predictions_match_user
   ON predictions (match_id, user_id);

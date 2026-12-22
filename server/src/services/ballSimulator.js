@@ -321,6 +321,7 @@ async function recordNextBall(matchId, { loop = false } = {}) {
         scoringSummary = await scoreOverPredictions(
           client,
           matchId,
+          cycleStartSeq,
           currentInnings,
           overNum,
           overRuns

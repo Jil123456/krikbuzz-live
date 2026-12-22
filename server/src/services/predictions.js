@@ -30,26 +30,27 @@ function scorePrediction(predictedBucket, actualRuns) {
 }
 
 /**
- * Scores all unscored predictions for a completed over inside the caller's DB transaction.
+ * Scores all unscored predictions for a completed over in the given cycle inside the caller's DB transaction.
  * Returns { scoredCount, actualRuns, actualBucket }.
  */
-async function scoreOverPredictions(client, matchId, innings, overNum, actualRuns) {
+async function scoreOverPredictions(client, matchId, cycle, innings, overNum, actualRuns) {
   const actualBucket = runsToBucket(actualRuns);
 
   const res = await client.query(
     `UPDATE predictions
      SET points_awarded = CASE
-       WHEN bucket = $4 THEN 10
-       WHEN ($4 = '0-5' AND bucket = '6-10')
-         OR ($4 = '6-10' AND bucket IN ('0-5', '11+'))
-         OR ($4 = '11+' AND bucket = '6-10') THEN 3
+       WHEN bucket = $5 THEN 10
+       WHEN ($5 = '0-5' AND bucket = '6-10')
+         OR ($5 = '6-10' AND bucket IN ('0-5', '11+'))
+         OR ($5 = '11+' AND bucket = '6-10') THEN 3
        ELSE 0
      END
      WHERE match_id = $1
-       AND innings = $2
-       AND over_num = $3
+       AND cycle = $2
+       AND innings = $3
+       AND over_num = $4
        AND points_awarded IS NULL`,
-    [matchId, innings, overNum, actualBucket]
+    [matchId, Number(cycle || 0), innings, overNum, actualBucket]
   );
 
   return {

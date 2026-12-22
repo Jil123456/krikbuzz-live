@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
 const { getCurrentParticipants } = require('../src/services/ballSimulator');
-const { runsToBucket, scorePrediction } = require('../src/services/predictions');
+const { runsToBucket, scorePrediction, scoreOverPredictions } = require('../src/services/predictions');
 const { createRateLimiter } = require('../src/services/rateLimit');
 const {
   moderateMessage,
@@ -130,6 +130,21 @@ test('predictions bucket mapping and 10/3/0 scoring matrix', () => {
   assert.equal(scorePrediction('11+', 2), 0);
   assert.equal(scorePrediction('11+', 9), 3);
   assert.equal(scorePrediction('11+', 18), 10);
+});
+
+test('scoreOverPredictions scopes scoring strictly to the current cycle', async () => {
+  const calls = [];
+  const fakeClient = {
+    query: async (sql, params) => {
+      calls.push({ sql, params });
+      return { rowCount: 2 };
+    },
+  };
+  const result = await scoreOverPredictions(fakeClient, 'demo', 240, 1, 2, 8);
+  assert.equal(result.scoredCount, 2);
+  assert.equal(result.actualBucket, '6-10');
+  assert.match(calls[0].sql, /cycle = \$2/);
+  assert.deepEqual(calls[0].params, ['demo', 240, 1, 2, '6-10']);
 });
 
 test('sliding-window rate limiter enforces 5 requests per 10 seconds', () => {
