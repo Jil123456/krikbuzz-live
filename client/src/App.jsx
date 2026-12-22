@@ -1,134 +1,148 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
-import { useMatchSocket } from './hooks/useMatchSocket'
-import { AuthModal } from './components/AuthModal'
-import { Scoreboard } from './components/Scoreboard'
-import { BallFeed } from './components/BallFeed'
-import { PredictionsPanel } from './components/PredictionsPanel'
-import { ChatPanel } from './components/ChatPanel'
-import { AskPanel } from './components/AskPanel'
+import { MatchDashboard } from './components/MatchDashboard'
+import { AuthPage } from './pages/AuthPage'
 
 const TOKEN_KEY = 'krikbuzz_token'
 
-const TABS = [
-  { id: 'feed', label: 'Live Feed' },
-  { id: 'predict', label: 'Predict' },
-  { id: 'chat', label: 'Fan Chat' },
-  { id: 'ask', label: 'Ask AI' },
-]
+function normalizePath(raw) {
+  if (raw === '/login' || raw === '/signup') return raw
+  return '/'
+}
 
 export default function App() {
-  const [matchId] = useState('demo')
-  const [reloadKey, setReloadKey] = useState(0)
-  const [activeTab, setActiveTab] = useState('feed')
+  const [pathname, setPathname] = useState(() => normalizePath(window.location.pathname))
   const [token, setToken] = useState(() => window.localStorage.getItem(TOKEN_KEY) || '')
   const [user, setUser] = useState(null)
-  const [authModal, setAuthModal] = useState({ open: false, mode: 'login' })
-  const [simulating, setSimulating] = useState(false)
-  const [simError, setSimError] = useState(null)
-  const [alertsEnabled, setAlertsEnabled] = useState(
-    () => typeof window !== 'undefined' && 'Notification' in window && window.Notification.permission === 'granted'
-  )
+  const [checkingAuth, setCheckingAuth] = useState(() => Boolean(window.localStorage.getItem(TOKEN_KEY)))
+  const [authCheckError, setAuthCheckError] = useState(null)
+  const [authRetryKey, setAuthRetryKey] = useState(0)
 
-  const {
-    match,
-    scoreboard,
-    balls,
-    chatMessages,
-    leaderboard,
-    previousLeaderboard,
-    previousCycle,
-    cycleResetVersion,
-    inningsSummary,
-    wicketAlert,
-    clearWicketAlert,
-    usingCache,
-    connectionState,
-    loading,
-    error,
-  } = useMatchSocket(matchId, reloadKey)
-
-  useEffect(() => {
-    if (!wicketAlert) return undefined
-    const timer = window.setTimeout(clearWicketAlert, 5500)
-    return () => window.clearTimeout(timer)
-  }, [wicketAlert, clearWicketAlert])
-
-  const handleEnableAlerts = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return
-    if (window.Notification.permission === 'granted') {
-      setAlertsEnabled(true)
-      return
+  const navigate = useCallback((to, { replace = false } = {}) => {
+    const target = normalizePath(to)
+    if (window.location.pathname !== target) {
+      if (replace) {
+        window.history.replaceState({}, '', target)
+      } else {
+        window.history.pushState({}, '', target)
+      }
     }
-    const perm = await window.Notification.requestPermission()
-    setAlertsEnabled(perm === 'granted')
-  }
+    setPathname(target)
+  }, [])
 
-  // Restore user session from saved JWT on load
+  // Keep pathname synced with browser back/forward buttons
   useEffect(() => {
-    if (!token) return undefined
+    const onPopState = () => {
+      setPathname(normalizePath(window.location.pathname))
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  // Verify saved JWT on load. Clear token ONLY on HTTP 401; preserve it on network/server errors.
+  useEffect(() => {
+    if (!token) {
+      return undefined
+    }
+    if (user) {
+      return undefined
+    }
+
     let active = true
     api
       .me(token)
       .then((data) => {
-        if (active) setUser(data.user)
+        if (!active) return
+        setUser(data.user)
+        setAuthCheckError(null)
       })
-      .catch(() => {
-        if (active) {
+      .catch((err) => {
+        if (!active) return
+        if (err && err.status === 401) {
           window.localStorage.removeItem(TOKEN_KEY)
           setToken('')
           setUser(null)
+          setAuthCheckError(null)
+        } else {
+          setAuthCheckError(err?.message || "Can't reach the server to verify your session.")
         }
       })
+      .finally(() => {
+        if (active) setCheckingAuth(false)
+      })
+
     return () => {
       active = false
     }
-  }, [token])
+  }, [token, user, authRetryKey])
 
-  const handleAuth = (newToken, newUser) => {
-    window.localStorage.setItem(TOKEN_KEY, newToken)
-    setToken(newToken)
-    setUser(newUser)
-  }
+  // Derive the effective route during render so redirects never trigger cascading setState.
+  const effectivePath = checkingAuth
+    ? pathname
+    : user
+      ? '/'
+      : token && authCheckError
+        ? pathname
+        : pathname === '/signup'
+          ? '/signup'
+          : '/login'
 
-  const handleLogout = () => {
+  // Sync only the external browser URL when auth redirects occur.
+  useEffect(() => {
+    if (checkingAuth) return
+    if (window.location.pathname !== effectivePath) {
+      window.history.replaceState({}, '', effectivePath)
+    }
+  }, [checkingAuth, effectivePath])
+
+  const handleAuth = useCallback(
+    (newToken, newUser) => {
+      window.localStorage.setItem(TOKEN_KEY, newToken)
+      setToken(newToken)
+      setUser(newUser)
+      setAuthCheckError(null)
+      setCheckingAuth(false)
+      navigate('/', { replace: true })
+    },
+    [navigate]
+  )
+
+  const handleLogout = useCallback(() => {
     window.localStorage.removeItem(TOKEN_KEY)
     setToken('')
     setUser(null)
+    setAuthCheckError(null)
+    setCheckingAuth(false)
+    navigate('/login', { replace: true })
+  }, [navigate])
+
+  const handleRetryAuthCheck = () => {
+    setAuthCheckError(null)
+    setCheckingAuth(true)
+    setAuthRetryKey((k) => k + 1)
   }
 
-  const handleSimulate = async () => {
-    if (!token || simulating) return
-    setSimulating(true)
-    setSimError(null)
-    try {
-      await api.simulateBall(matchId, token)
-    } catch (err) {
-      setSimError(err.message || 'Failed to simulate ball')
-    } finally {
-      setSimulating(false)
-    }
+  // While verifying a saved token, show a full-page loader (no dashboard or WebSocket yet).
+  if (checkingAuth) {
+    return (
+      <div className="auth-page">
+        <div className="auth-loader" role="status" aria-live="polite">
+          <div className="brand-mark" aria-hidden="true">
+            KB
+          </div>
+          <div className="spinner" aria-hidden="true" />
+          <p className="panel-sub">Checking your session…</p>
+        </div>
+      </div>
+    )
   }
 
-  const handleTabKeyDown = (e, idx) => {
-    if (e.key === 'ArrowRight') {
-      e.preventDefault()
-      setActiveTab(TABS[(idx + 1) % TABS.length].id)
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault()
-      setActiveTab(TABS[(idx - 1 + TABS.length) % TABS.length].id)
-    }
-  }
-
-  return (
-    <div className="app-shell">
-      <a href="#main-content" className="skip-link">
-        Skip to match content
-      </a>
-
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand">
+  // Network/5xx error while verifying a saved token: keep the token and offer retry.
+  if (!user && token && authCheckError) {
+    return (
+      <div className="auth-page">
+        <div className="auth-page-card">
+          <div className="auth-brand">
             <div className="brand-mark" aria-hidden="true">
               KB
             </div>
@@ -137,206 +151,39 @@ export default function App() {
               <div className="brand-sub">Realtime Match Centre</div>
             </div>
           </div>
-
-          <div className="header-actions">
-            {user ? (
-              <>
-                <div className="user-pill">
-                  <span className="user-avatar" aria-hidden="true">
-                    {(user.name || '?')[0].toUpperCase()}
-                  </span>
-                  <span className="user-name-text">{user.name}</span>
-                  {user.role === 'admin' && <span className="role-badge">Admin</span>}
-                </div>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={handleLogout}>
-                  Log out
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setAuthModal({ open: true, mode: 'login' })}
-                >
-                  Log in
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => setAuthModal({ open: true, mode: 'signup' })}
-                >
-                  Sign up
-                </button>
-              </>
-            )}
+          <div className="alert error" role="alert">
+            {authCheckError}
           </div>
-        </div>
-      </header>
-
-      <main id="main-content" className="main-content">
-        {error && (
-          <div className="alert error" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <span>{error}</span>
-            <button type="button" className="btn btn-sm" onClick={() => setReloadKey((k) => k + 1)}>
+          <p className="panel-sub" style={{ marginBottom: 14 }}>
+            Your saved session was kept safe. Please try again when the server is reachable.
+          </p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <button type="button" className="btn btn-primary" onClick={handleRetryAuthCheck}>
               Retry
             </button>
-          </div>
-        )}
-
-        {wicketAlert && (
-          <div className="alert wicket-toast" role="status" aria-live="assertive">
-            <span>{wicketAlert.text}</span>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={clearWicketAlert} aria-label="Dismiss wicket alert">
-              ✕
+            <button type="button" className="btn btn-ghost" onClick={handleLogout}>
+              Log out and sign in again
             </button>
           </div>
-        )}
-
-        {usingCache && (
-          <div className="alert warn" role="status">
-            Offline — showing your last cached scorecard. Live updates will resume automatically when back online.
-          </div>
-        )}
-
-        {simError && (
-          <div className="alert error" role="alert">
-            {simError}
-          </div>
-        )}
-
-        <Scoreboard
-          match={match}
-          scoreboard={scoreboard}
-          balls={balls}
-          connectionState={connectionState}
-          isAdmin={user?.role === 'admin'}
-          onSimulate={handleSimulate}
-          simulating={simulating}
-          alertsEnabled={alertsEnabled}
-          onEnableAlerts={typeof window !== 'undefined' && 'Notification' in window ? handleEnableAlerts : null}
-        />
-
-        {inningsSummary && Array.isArray(inningsSummary.highlights) && (
-          <section className="card" aria-label="Innings summary">
-            <div className="panel-heading" style={{ marginBottom: 8 }}>
-              <div>
-                <h2>
-                  Innings {inningsSummary.innings} Summary — {inningsSummary.team} {inningsSummary.runs}/{inningsSummary.wickets} ({inningsSummary.overs} ov)
-                </h2>
-                <p className="panel-sub">3 grounded highlights</p>
-              </div>
-              <span className={`source-tag ${inningsSummary.source === 'llm' ? 'llm' : 'deterministic'}`}>
-                {inningsSummary.source === 'llm' ? 'AI · Grounded' : 'Verified summary'}
-              </span>
-            </div>
-            <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.55, fontSize: '0.88rem' }}>
-              {inningsSummary.highlights.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-          </section>
-        )}
-
-        <div className="tabs-bar" role="tablist" aria-label="Match centre sections">
-          {TABS.map((tab, idx) => (
-            <button
-              key={tab.id}
-              id={`tab-${tab.id}`}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              aria-controls={`panel-${tab.id}`}
-              tabIndex={activeTab === tab.id ? 0 : -1}
-              className="tab-btn"
-              onClick={() => setActiveTab(tab.id)}
-              onKeyDown={(e) => handleTabKeyDown(e, idx)}
-            >
-              {tab.label}
-            </button>
-          ))}
         </div>
+      </div>
+    )
+  }
 
-        {loading ? (
-          <div className="card" style={{ minHeight: 360 }} aria-busy="true" aria-label="Loading match centre">
-            <div className="skeleton" style={{ marginBottom: 10 }} />
-            <div className="skeleton" style={{ marginBottom: 10 }} />
-            <div className="skeleton" style={{ marginBottom: 10 }} />
-            <div className="skeleton" />
-          </div>
-        ) : (
-          <>
-            <section
-              id="panel-feed"
-              role="tabpanel"
-              aria-labelledby="tab-feed"
-              hidden={activeTab !== 'feed'}
-            >
-              {activeTab === 'feed' && <BallFeed balls={balls} scoreboard={scoreboard} />}
-            </section>
+  // Logged-out users: only render /login or /signup (never mount MatchDashboard or open WS).
+  if (!user) {
+    const mode = effectivePath === '/signup' ? 'signup' : 'login'
+    return <AuthPage mode={mode} onAuth={handleAuth} onNavigate={navigate} />
+  }
 
-            <section
-              id="panel-predict"
-              role="tabpanel"
-              aria-labelledby="tab-predict"
-              hidden={activeTab !== 'predict'}
-            >
-              {activeTab === 'predict' && (
-                <PredictionsPanel
-                  matchId={matchId}
-                  match={match}
-                  scoreboard={scoreboard}
-                  leaderboard={leaderboard}
-                  previousLeaderboard={previousLeaderboard}
-                  previousCycle={previousCycle}
-                  cycleResetVersion={cycleResetVersion}
-                  token={token}
-                  user={user}
-                  onRequireAuth={() => setAuthModal({ open: true, mode: 'login' })}
-                />
-              )}
-            </section>
-
-            <section
-              id="panel-chat"
-              role="tabpanel"
-              aria-labelledby="tab-chat"
-              hidden={activeTab !== 'chat'}
-            >
-              {activeTab === 'chat' && (
-                <ChatPanel
-                  matchId={matchId}
-                  messages={chatMessages}
-                  token={token}
-                  user={user}
-                  onRequireAuth={() => setAuthModal({ open: true, mode: 'login' })}
-                />
-              )}
-            </section>
-
-            <section
-              id="panel-ask"
-              role="tabpanel"
-              aria-labelledby="tab-ask"
-              hidden={activeTab !== 'ask'}
-            >
-              {activeTab === 'ask' && <AskPanel matchId={matchId} />}
-            </section>
-          </>
-        )}
-      </main>
-
-      <footer className="footer">
-        Krikbuzz Live · Real-time cricket match centre with AI commentary, predictions &amp; grounded Q&amp;A
-      </footer>
-
-      <AuthModal
-        key={`${authModal.open}-${authModal.mode}`}
-        open={authModal.open}
-        initialMode={authModal.mode}
-        onClose={() => setAuthModal((prev) => ({ ...prev, open: false }))}
-        onAuth={handleAuth}
-      />
-    </div>
+  // Logged-in users on "/": render the full live match dashboard.
+  return (
+    <MatchDashboard
+      matchId="demo"
+      token={token}
+      user={user}
+      onLogout={handleLogout}
+      onRequireAuth={handleLogout}
+    />
   )
 }

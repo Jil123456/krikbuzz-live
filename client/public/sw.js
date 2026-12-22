@@ -1,5 +1,5 @@
-const CACHE_NAME = 'krikbuzz-live-v2';
-const APP_SHELL = ['/manifest.webmanifest', '/favicon.svg'];
+const CACHE_NAME = 'krikbuzz-live-v3';
+const APP_SHELL = ['/manifest.webmanifest', '/favicon.svg', '/index.html'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -44,8 +44,15 @@ self.addEventListener('fetch', (event) => {
 
   if (url.pathname.startsWith('/api/')) return;
 
-  // Network-first for HTML navigation so redeploys immediately pick up new hashed bundles.
-  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+  // Network-first for HTML navigation and SPA routes so redeploys immediately pick up new bundles
+  // and refreshing /login or /signup works cleanly offline as well.
+  if (
+    request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname === '/index.html' ||
+    url.pathname === '/login' ||
+    url.pathname === '/signup'
+  ) {
     event.respondWith(
       fetch(request)
         .then((res) => {

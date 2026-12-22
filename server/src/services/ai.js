@@ -242,6 +242,14 @@ function buildFallbackCommentary(ball) {
   if (ball.extraType === 'noball') {
     return `No-ball by ${ball.bowler}! ${ball.batter} picks up ${ball.runsOffBat} off the bat plus 1 extra.${scoreTag}`;
   }
+  if (ball.extraType === 'legbye') {
+    const n = Number(ball.extras || ball.totalRuns || 0);
+    return `${n} leg bye${n === 1 ? '' : 's'} off ${ball.bowler} at ${label}.${scoreTag}`;
+  }
+  if (ball.extraType === 'bye') {
+    const n = Number(ball.extras || ball.totalRuns || 0);
+    return `${n} bye${n === 1 ? '' : 's'} off ${ball.bowler} at ${label}.${scoreTag}`;
+  }
   if (ball.runsOffBat === 6) {
     return `SIX! ${ball.batter} launches ${ball.bowler} over the ropes at ${label}.${scoreTag}`;
   }

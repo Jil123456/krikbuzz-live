@@ -852,6 +852,19 @@ test('instant template commentary builds from ball data and handles slow/failing
     /WICKET.*M\. Starc dismisses V\. Kohli \(bowled\)/
   );
 
+  const legBye2 = buildFallbackCommentary({ over: 2, ballInOver: 1, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 0, extras: 2, extraType: 'legbye', totalRuns: 2, isWicket: false });
+  assert.match(legBye2, /2 leg byes/);
+  assert.doesNotMatch(legBye2, /takes/i);
+  const legBye1 = buildFallbackCommentary({ over: 2, ballInOver: 2, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 0, extras: 1, extraType: 'legbye', totalRuns: 1, isWicket: false });
+  assert.match(legBye1, /1 leg bye\b/);
+  assert.doesNotMatch(legBye1, /takes/i);
+  const bye2 = buildFallbackCommentary({ over: 2, ballInOver: 3, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 0, extras: 2, extraType: 'bye', totalRuns: 2, isWicket: false });
+  assert.match(bye2, /2 byes/);
+  assert.doesNotMatch(bye2, /takes/i);
+  const bye1 = buildFallbackCommentary({ over: 2, ballInOver: 4, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 0, extras: 1, extraType: 'bye', totalRuns: 1, isWicket: false });
+  assert.match(bye1, /1 bye\b/);
+  assert.doesNotMatch(bye1, /takes/i);
+
   const dbUpdates = [];
   db.query = async (sql, params) => {
     if (sql.includes('UPDATE balls SET commentary')) {

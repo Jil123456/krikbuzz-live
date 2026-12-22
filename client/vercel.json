@@ -17,5 +17,11 @@
         }
       ]
     }
+  ],
+  "rewrites": [
+    {
+      "source": "/((?!api/|ws/|assets/|favicon\\.svg|manifest\\.webmanifest|sw\\.js|robots\\.txt|google[a-z0-9]+\\.html).*)",
+      "destination": "/index.html"
+    }
   ]
 }
