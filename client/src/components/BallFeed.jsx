@@ -15,13 +15,14 @@ export function BallFeed({ balls, scoreboard }) {
   const bowlers = scoreboard?.bowlers || []
   const overBreakdown = scoreboard?.overBreakdown || []
   const maxOverRuns = Math.max(10, ...overBreakdown.map((o) => o.runs))
+  const cycleStartSeq = Number(scoreboard?.cycleStartSeq ?? 0)
 
   return (
     <div className="card">
       <div className="panel-heading">
         <div>
           <h2>Ball-by-ball commentary</h2>
-          <p className="panel-sub">AI commentary streams in live without blocking deliveries</p>
+          <p className="panel-sub">Instant commentary · AI upgrades live without delaying balls</p>
         </div>
         <span className="panel-sub">{balls.length} balls loaded</span>
       </div>
@@ -36,6 +37,7 @@ export function BallFeed({ balls, scoreboard }) {
             const info = getBallChipInfo(ball)
             const overLabel = formatBallOverLabel(ball)
             const isEndOfOver = ball.isLegal && ball.ballInOver === 6
+            const matchBallNum = Number(ball.seq) - cycleStartSeq
             return (
               <li key={ball.seq} className="feed-item">
                 <span className={`ball-chip ${info.cls}`} aria-label={info.desc}>
@@ -53,6 +55,7 @@ export function BallFeed({ balls, scoreboard }) {
                       {ball.bowler} to {ball.batter}
                     </span>
                     <span className="feed-seq">
+                      {matchBallNum > 0 ? `Match ball ${matchBallNum} · ` : ''}
                       {ball.createdAt ? `${formatBallTime(ball.createdAt)} · ` : ''}#{ball.seq}
                     </span>
                   </div>

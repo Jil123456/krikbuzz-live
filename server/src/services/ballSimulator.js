@@ -2,6 +2,7 @@ const { pool } = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
 const { scoreOverPredictions, getLeaderboard } = require('./predictions');
 const {
+  buildFallbackCommentary,
   generateAndPersistCommentary,
   broadcastInningsSummary,
   getCurrentCycleSummaries,
@@ -195,13 +196,28 @@ async function recordNextBall(matchId, { loop = false } = {}) {
       const outcome = pickRandomOutcome();
       const totalRuns = outcome.runsOffBat + outcome.extras;
       const dismissedBatter = outcome.isWicket ? batter : null;
+      // Instant template commentary built strictly from this ball's data (runs, wicket, extras, batter, bowler).
+      const templateCommentary = buildFallbackCommentary({
+        over: overNum,
+        ballInOver,
+        innings: currentInnings,
+        batter,
+        bowler,
+        runsOffBat: outcome.runsOffBat,
+        extras: outcome.extras,
+        extraType: outcome.extraType,
+        totalRuns,
+        isWicket: outcome.isWicket,
+        wicketType: outcome.wicketType,
+        dismissedBatter,
+      });
 
       const insertRes = await client.query(
         `INSERT INTO balls (
            match_id, seq, innings, over_num, ball_in_over, is_legal,
            runs_off_bat, extras, extra_type, total_runs,
-           is_wicket, wicket_type, dismissed_batter, batter, bowler
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+           is_wicket, wicket_type, dismissed_batter, batter, bowler, commentary
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          RETURNING *`,
         [
           matchId,
@@ -219,6 +235,7 @@ async function recordNextBall(matchId, { loop = false } = {}) {
           dismissedBatter,
           batter,
           bowler,
+          templateCommentary,
         ]
       );
 

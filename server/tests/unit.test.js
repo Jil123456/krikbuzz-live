@@ -24,7 +24,10 @@ const {
 const { createRateLimiter } = require('../src/services/rateLimit');
 const {
   moderateMessage,
+  buildFallbackCommentary,
   generateBallCommentary,
+  generateAndPersistCommentary,
+  COMMENTARY_TIMEOUT_MS,
   hasOnlyGroundedNumbers,
   preservesNamesAndNumbers,
   buildMatchFacts,
@@ -825,5 +828,130 @@ test('new cycle resets chat, leaderboard, and innings summaries while preserving
     db.query = origQuery;
     if (origJwtSecret !== undefined) process.env.JWT_SECRET = origJwtSecret;
     else delete process.env.JWT_SECRET;
+  }
+});
+
+test('instant template commentary builds from ball data and handles slow/failing/stale LLM safely', async () => {
+  const origQuery = db.query;
+  const origFetch = global.fetch;
+  const prevKey = process.env.LLM_API_KEY;
+  process.env.LLM_API_KEY = 'gsk_comm_test_key';
+  resetLlmCooldowns();
+
+  // 1. Template lines built purely from the ball's own data (no scoreboard needed)
+  assert.match(
+    buildFallbackCommentary({ over: 1, ballInOver: 1, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 4, extras: 0, extraType: null, totalRuns: 4, isWicket: false }),
+    /FOUR! V\. Kohli punches M\. Starc/
+  );
+  assert.match(
+    buildFallbackCommentary({ over: 1, ballInOver: 2, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 0, extras: 1, extraType: 'wide', totalRuns: 1, isWicket: false }),
+    /Wide from M\. Starc to V\. Kohli/
+  );
+  assert.match(
+    buildFallbackCommentary({ over: 1, ballInOver: 3, batter: 'V. Kohli', bowler: 'M\. Starc', runsOffBat: 0, extras: 0, extraType: null, totalRuns: 0, isWicket: true, wicketType: 'bowled', dismissedBatter: 'V. Kohli' }),
+    /WICKET.*M\. Starc dismisses V\. Kohli \(bowled\)/
+  );
+
+  const dbUpdates = [];
+  db.query = async (sql, params) => {
+    if (sql.includes('UPDATE balls SET commentary')) {
+      dbUpdates.push({ matchId: params[0], seq: params[1], commentary: params[2] });
+    }
+    return { rows: [] };
+  };
+
+  try {
+    assert.equal(COMMENTARY_TIMEOUT_MS, 2000);
+
+    // 2. Failing LLM keeps the template (no DB overwrite)
+    global.fetch = async () => ({ ok: false, status: 500, text: async () => 'boom' });
+    const failRes = await generateAndPersistCommentary(
+      'comm-test',
+      { seq: 1, over: 1, ballInOver: 1, innings: 1, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 4, extras: 0, extraType: null, totalRuns: 4, isWicket: false, commentary: 'Template line 1' },
+      { skipThrottle: true }
+    );
+    assert.equal(failRes.upgraded, false);
+    assert.equal(failRes.commentary, 'Template line 1');
+    assert.equal(dbUpdates.length, 0);
+
+    // 3. Slow LLM (>2s) times out cleanly and keeps the template
+    const started = Date.now();
+    global.fetch = async () => new Promise(() => {}); // stalls forever, ignoring AbortSignal
+    const slowRes = await generateAndPersistCommentary(
+      'comm-test',
+      { seq: 2, over: 1, ballInOver: 2, innings: 1, batter: 'V. Kohli', bowler: 'M. Starc', runsOffBat: 6, extras: 0, extraType: null, totalRuns: 6, isWicket: false, commentary: 'Template line 2' },
+      { skipThrottle: true }
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(slowRes.upgraded, false);
+    assert.equal(slowRes.commentary, 'Template line 2');
+    assert.ok(elapsed >= 1900 && elapsed < 3500, `expected ~2s timeout, got ${elapsed}ms`);
+    assert.equal(dbUpdates.length, 0);
+
+    // 4. Stale / overlapping balls are skipped and late AI result is dropped (no queue builds up)
+    let llmCalls = 0;
+    let finishSlowBall10;
+    global.fetch = async () => {
+      llmCalls += 1;
+      return new Promise((resolve) => {
+        finishSlowBall10 = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ choices: [{ message: { content: 'AI line for stale ball 10!' } }] }),
+          });
+      });
+    };
+
+    const p10 = generateAndPersistCommentary(
+      'comm-test',
+      { seq: 10, over: 2, ballInOver: 4, innings: 1, batter: 'R. Sharma', bowler: 'P. Cummins', runsOffBat: 4, extras: 0, extraType: null, totalRuns: 4, isWicket: false, commentary: 'Template 10' },
+      { skipThrottle: true, timeoutMs: 2000 }
+    );
+    // Let setImmediate fire so ball 10 enters fetch
+    await new Promise((r) => setTimeout(r, 20));
+    // Ball 11 arrives while ball 10 is still waiting on the LLM -> must skip (no queue)
+    const p11 = await generateAndPersistCommentary(
+      'comm-test',
+      { seq: 11, over: 2, ballInOver: 5, innings: 1, batter: 'R. Sharma', bowler: 'P. Cummins', runsOffBat: 1, extras: 0, extraType: null, totalRuns: 1, isWicket: false, commentary: 'Template 11' },
+      { skipThrottle: true, timeoutMs: 2000 }
+    );
+    assert.equal(p11.upgraded, false);
+    assert.equal(p11.reason, 'skipped_busy');
+    assert.equal(llmCalls, 1, 'LLM must not be queued for overlapping ball 11');
+
+    // Now ball 10's LLM finishes after ball 11 already arrived -> drop stale result!
+    finishSlowBall10();
+    const res10 = await p10;
+    assert.equal(res10.upgraded, false);
+    assert.equal(res10.reason, 'stale_after_call');
+    assert.equal(dbUpdates.length, 0);
+
+    // 5. Fast successful LLM for the latest ball upgrades DB once
+    global.fetch = async () => {
+      llmCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: 'Cracking drive through extra cover!' } }] }),
+      };
+    };
+    const okRes = await generateAndPersistCommentary(
+      'comm-test',
+      { seq: 12, over: 2, ballInOver: 6, innings: 1, batter: 'R. Sharma', bowler: 'P. Cummins', runsOffBat: 4, extras: 0, extraType: null, totalRuns: 4, isWicket: false, commentary: 'Template 12' },
+      { skipThrottle: true, timeoutMs: 2000 }
+    );
+    assert.equal(okRes.upgraded, true);
+    assert.equal(okRes.commentary, 'Cracking drive through extra cover!');
+    assert.equal(llmCalls, 2);
+    assert.equal(dbUpdates.length, 1);
+    assert.equal(dbUpdates[0].seq, 12);
+    assert.equal(dbUpdates[0].commentary, 'Cracking drive through extra cover!');
+  } finally {
+    global.fetch = origFetch;
+    db.query = origQuery;
+    resetLlmCooldowns();
+    if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+    else delete process.env.LLM_API_KEY;
   }
 });

@@ -29,6 +29,8 @@ export function Scoreboard({
   const recentBalls = balls.slice(-8)
   const label = CONNECTION_LABELS[connectionState] || 'Live'
   const firstInningsDone = scoreboard.innings === 2
+  const cycleStartSeq = Number(scoreboard.cycleStartSeq ?? match.cycleStartSeq ?? 0)
+  const matchBallCount = Math.max(0, Number(scoreboard.lastSeq || 0) - cycleStartSeq)
 
   return (
     <section className="scoreboard-card" aria-label="Live scoreboard">
@@ -163,7 +165,7 @@ export function Scoreboard({
           )}
         </div>
         <span className="panel-sub" style={{ fontVariantNumeric: 'tabular-nums' }}>
-          Seq #{scoreboard.lastSeq || 0}
+          {matchBallCount > 0 ? `Match ball ${matchBallCount} · ` : ''}Seq #{scoreboard.lastSeq || 0}
         </span>
       </div>
     </section>

@@ -1,4 +1,4 @@
-const { query } = require('../db');
+const db = require('../db');
 const { broadcastEvent } = require('../ws/hub');
 const { computeScoreboard } = require('./scoreboard');
 const { invalidateMatchSnapshot } = require('./snapshotCache');
@@ -10,17 +10,23 @@ const {
 } = require('./lineups');
 
 const LLM_TIMEOUT_MS = 8000;
+const COMMENTARY_TIMEOUT_MS = 2000;
 const COMMENTARY_MIN_INTERVAL_MS = Number(process.env.COMMENTARY_MIN_INTERVAL_MS) || 10_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 let lastCommentaryLlmAt = 0;
 let llmCooldownUntil = 0;
 let moderationCooldownUntil = 0;
+// Track latest seq & in-flight commentary per match so slow LLM calls never queue up or overwrite newer balls.
+const latestCommentarySeq = new Map(); // matchId -> number
+const inFlightCommentary = new Set(); // matchId
 
 function resetLlmCooldowns() {
   lastCommentaryLlmAt = 0;
   llmCooldownUntil = 0;
   moderationCooldownUntil = 0;
+  latestCommentarySeq.clear();
+  inFlightCommentary.clear();
 }
 
 function getModerationApiKey() {
@@ -60,7 +66,7 @@ function detectProvider(apiKey) {
 async function callLlm(
   systemPrompt,
   userPrompt,
-  { maxTokens = 160, temperature = 0.2, purpose = 'general' } = {}
+  { maxTokens = 160, temperature = 0.2, purpose = 'general', timeoutMs = LLM_TIMEOUT_MS } = {}
 ) {
   const isModeration = purpose === 'moderation';
   const apiKey = isModeration
@@ -82,7 +88,7 @@ async function callLlm(
   const provider = isModeration
     ? (process.env.MODERATION_LLM_PROVIDER || '').trim().toLowerCase() || detectProvider(apiKey)
     : detectProvider(apiKey);
-  const signal = AbortSignal.timeout(LLM_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(timeoutMs);
 
   if (provider === 'gemini') {
     const model = isModeration
@@ -245,24 +251,37 @@ function buildFallbackCommentary(ball) {
   return `${ball.batter} takes ${ball.totalRuns} run${ball.totalRuns === 1 ? '' : 's'} off ${ball.bowler} at ${label}.${scoreTag}`;
 }
 
-async function generateBallCommentary(ball) {
-  const fallback = buildFallbackCommentary(ball);
+function withTimeout(promise, ms) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`LLM timeout after ${ms}ms`)), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function generateAiCommentaryUpgrade(ball, { timeoutMs = COMMENTARY_TIMEOUT_MS, skipThrottle = false } = {}) {
+  const fallback = ball.commentary || buildFallbackCommentary(ball);
   if (!(process.env.LLM_API_KEY || '').trim()) {
-    return fallback;
+    return { commentary: fallback, upgraded: false, reason: 'no_key' };
   }
 
   // Respect 429 cooldown and throttle routine deliveries so free-tier RPM
   // stays available for key balls (4s/6s/wickets), Ask the match, and moderation.
   const now = Date.now();
   if (now < llmCooldownUntil) {
-    return fallback;
+    return { commentary: fallback, upgraded: false, reason: 'cooldown' };
   }
-  const isKeyBall = ball.isWicket || ball.runsOffBat === 4 || ball.runsOffBat === 6;
-  if (!isKeyBall && now - lastCommentaryLlmAt < COMMENTARY_MIN_INTERVAL_MS) {
-    return fallback;
-  }
-  if (isKeyBall && now - lastCommentaryLlmAt < 4000) {
-    return fallback;
+  if (!skipThrottle) {
+    const isKeyBall = ball.isWicket || ball.runsOffBat === 4 || ball.runsOffBat === 6;
+    if (!isKeyBall && now - lastCommentaryLlmAt < COMMENTARY_MIN_INTERVAL_MS) {
+      return { commentary: fallback, upgraded: false, reason: 'throttled' };
+    }
+    if (isKeyBall && now - lastCommentaryLlmAt < 4000) {
+      return { commentary: fallback, upgraded: false, reason: 'throttled' };
+    }
   }
   lastCommentaryLlmAt = now;
 
@@ -283,41 +302,89 @@ async function generateBallCommentary(ball) {
   };
 
   try {
-    const line = await callLlm(
-      'You are a concise cricket commentator. Write exactly ONE exciting sentence describing ONLY the delivery in the JSON data. Never invent player stats, records, venue details, or events not in the data.',
-      JSON.stringify(facts),
-      { maxTokens: 60, temperature: 0.4 }
+    const line = await withTimeout(
+      callLlm(
+        'You are a concise cricket commentator. Write exactly ONE exciting sentence describing ONLY the delivery in the JSON data. Never invent player stats, records, venue details, or events not in the data.',
+        JSON.stringify(facts),
+        { maxTokens: 60, temperature: 0.4, timeoutMs }
+      ),
+      timeoutMs
     );
-    return line ? line.replace(/\s+/g, ' ').trim() : fallback;
+    const cleaned = line ? line.replace(/\s+/g, ' ').trim() : '';
+    if (!cleaned) {
+      return { commentary: fallback, upgraded: false, reason: 'empty' };
+    }
+    return { commentary: cleaned, upgraded: true, reason: 'llm' };
   } catch (err) {
     if (!/HTTP 429/.test(err.message)) {
       console.error('LLM commentary fallback:', err.message);
     }
-    return fallback;
+    return { commentary: fallback, upgraded: false, reason: 'error' };
   }
 }
 
+async function generateBallCommentary(ball) {
+  const result = await generateAiCommentaryUpgrade(ball);
+  return result.commentary;
+}
+
 /**
- * Fire-and-forget commentary generator. Never blocks live ball fan-out.
+ * Fire-and-forget commentary upgrader. Never blocks live ball fan-out.
+ * - Ball is already saved and broadcast with its instant template line.
+ * - Calls the LLM once per ball (never once per fan) with a 2s timeout.
+ * - Skips stale/overlapping requests so no backlog of old balls builds up.
+ * - Only updates DB and broadcasts if the LLM succeeds AND this ball is still the latest.
  */
-function generateAndPersistCommentary(matchId, ballMessage) {
-  setImmediate(async () => {
-    try {
-      const commentary = await generateBallCommentary(ballMessage);
-      await query(
-        'UPDATE balls SET commentary = $3 WHERE match_id = $1 AND seq = $2',
-        [matchId, ballMessage.seq, commentary]
-      );
-      invalidateMatchSnapshot(matchId);
-      broadcastEvent(matchId, {
-        type: 'commentary',
-        matchId,
-        seq: ballMessage.seq,
-        commentary,
-      });
-    } catch (err) {
-      console.error('Async commentary error:', err.message);
-    }
+function generateAndPersistCommentary(matchId, ballMessage, { timeoutMs = COMMENTARY_TIMEOUT_MS, skipThrottle = false } = {}) {
+  const seq = Number(ballMessage.seq);
+  const prevLatest = latestCommentarySeq.get(matchId) || 0;
+  if (seq > prevLatest) {
+    latestCommentarySeq.set(matchId, seq);
+  } else if (seq < prevLatest) {
+    return Promise.resolve({ upgraded: false, reason: 'stale_before_start' });
+  }
+
+  if (inFlightCommentary.has(matchId)) {
+    return Promise.resolve({ upgraded: false, reason: 'skipped_busy' });
+  }
+
+  inFlightCommentary.add(matchId);
+  return new Promise((resolve) => {
+    setImmediate(async () => {
+      try {
+        if (seq < (latestCommentarySeq.get(matchId) || 0)) {
+          resolve({ upgraded: false, reason: 'stale_before_call' });
+          return;
+        }
+        const result = await generateAiCommentaryUpgrade(ballMessage, { timeoutMs, skipThrottle });
+        if (!result.upgraded) {
+          resolve(result);
+          return;
+        }
+        // Drop late AI result if a newer ball arrived while the LLM was responding.
+        if (seq < (latestCommentarySeq.get(matchId) || 0)) {
+          resolve({ upgraded: false, reason: 'stale_after_call' });
+          return;
+        }
+        await db.query(
+          'UPDATE balls SET commentary = $3 WHERE match_id = $1 AND seq = $2',
+          [matchId, seq, result.commentary]
+        );
+        invalidateMatchSnapshot(matchId);
+        broadcastEvent(matchId, {
+          type: 'commentary',
+          matchId,
+          seq,
+          commentary: result.commentary,
+        });
+        resolve(result);
+      } catch (err) {
+        console.error('Async commentary error:', err.message);
+        resolve({ upgraded: false, reason: 'error' });
+      } finally {
+        inFlightCommentary.delete(matchId);
+      }
+    });
   });
 }
 
@@ -975,8 +1042,11 @@ function broadcastInningsSummary(match, inningsNum, allCycleBalls) {
 
 module.exports = {
   moderateMessage,
+  buildFallbackCommentary,
   generateBallCommentary,
+  generateAiCommentaryUpgrade,
   generateAndPersistCommentary,
+  COMMENTARY_TIMEOUT_MS,
   buildMatchFacts,
   hasOnlyGroundedNumbers,
   preservesNamesAndNumbers,
