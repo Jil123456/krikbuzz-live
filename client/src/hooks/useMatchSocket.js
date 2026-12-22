@@ -38,6 +38,24 @@ function writeLastSeq(matchId, seq) {
   }
 }
 
+function mergeChatMessages(existing, incoming) {
+  const byId = new Map()
+  for (const m of existing) {
+    if (m && m.id != null) byId.set(m.id, m)
+  }
+  for (const m of incoming) {
+    if (m && m.id != null) byId.set(m.id, m)
+  }
+  const merged = Array.from(byId.values())
+  merged.sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : NaN
+    const tb = b.createdAt ? Date.parse(b.createdAt) : NaN
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return ta - tb
+    return Number(a.id) - Number(b.id)
+  })
+  return merged.length > MAX_CHAT_KEPT ? merged.slice(-MAX_CHAT_KEPT) : merged
+}
+
 /**
  * Manages REST hydration + WebSocket realtime stream with automatic
  * exponential-backoff reconnect, lossless `?since=<lastSeq>` replay,
@@ -68,6 +86,24 @@ export function useMatchSocket(matchId, reloadKey = 0) {
     cancelledRef.current = false
     lastSeqRef.current = readLastSeq(matchId)
     retryCountRef.current = 0
+    let hasOpenedOnce = false
+    let hydrateTimer = null
+    let hydrateAttempts = 0
+
+    const syncChatAndLeaderboard = () => {
+      Promise.allSettled([
+        api.getChat(matchId, 50),
+        api.getLeaderboard(matchId),
+      ]).then(([chatResult, lbResult]) => {
+        if (cancelledRef.current) return
+        if (chatResult.status === 'fulfilled' && Array.isArray(chatResult.value?.messages)) {
+          setChatMessages((prev) => mergeChatMessages(prev, chatResult.value.messages))
+        }
+        if (lbResult.status === 'fulfilled' && Array.isArray(lbResult.value?.leaderboard)) {
+          setLeaderboard(lbResult.value.leaderboard)
+        }
+      })
+    }
 
     const connectWs = () => {
       if (cancelledRef.current) return
@@ -83,8 +119,14 @@ export function useMatchSocket(matchId, reloadKey = 0) {
           ws.close()
           return
         }
+        const isReconnect = hasOpenedOnce
+        hasOpenedOnce = true
         retryCountRef.current = 0
+        setError(null)
         setConnectionState('live')
+        if (isReconnect) {
+          syncChatAndLeaderboard()
+        }
       })
 
       ws.addEventListener('message', (event) => {
@@ -196,6 +238,8 @@ export function useMatchSocket(matchId, reloadKey = 0) {
         setMatch(matchData.match)
         setScoreboard(matchData.scoreboard)
         setUsingCache(false)
+        setError(null)
+        hydrateAttempts = 0
 
         const recentBalls = Array.isArray(matchData.recentBalls) ? matchData.recentBalls : []
         const latestSeq = recentBalls.reduce((max, b) => Math.max(max, Number(b.seq)), 0)
@@ -216,19 +260,8 @@ export function useMatchSocket(matchId, reloadKey = 0) {
         connectWs()
 
         // Non-blocking background hydration for Chat and Leaderboard tabs.
-        Promise.allSettled([
-          api.getChat(matchId, 50),
-          api.getLeaderboard(matchId),
-        ]).then(([chatResult, lbResult]) => {
-          if (cancelledRef.current) return
-          if (chatResult.status === 'fulfilled' && Array.isArray(chatResult.value?.messages)) {
-            setChatMessages(chatResult.value.messages)
-          }
-          if (lbResult.status === 'fulfilled' && Array.isArray(lbResult.value?.leaderboard)) {
-            setLeaderboard(lbResult.value.leaderboard)
-          }
-        })
-      } catch (err) {
+        syncChatAndLeaderboard()
+      } catch {
         if (cancelledRef.current) return
         const cached = readCachedSnapshot(matchId)
         if (cached && cached.match && cached.scoreboard) {
@@ -238,10 +271,13 @@ export function useMatchSocket(matchId, reloadKey = 0) {
           setUsingCache(true)
           setError(null)
         } else {
-          setError(err.message || 'Failed to load match data')
+          setError("Can't reach the server. Retrying...")
         }
         setLoading(false)
         setConnectionState('offline')
+        hydrateAttempts += 1
+        const retryDelay = Math.min(15_000, 2000 * 2 ** Math.min(hydrateAttempts - 1, 3))
+        hydrateTimer = window.setTimeout(hydrate, retryDelay)
       }
     }
 
@@ -249,6 +285,10 @@ export function useMatchSocket(matchId, reloadKey = 0) {
 
     return () => {
       cancelledRef.current = true
+      if (hydrateTimer) {
+        window.clearTimeout(hydrateTimer)
+        hydrateTimer = null
+      }
       if (reconnectTimerRef.current) {
         window.clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null

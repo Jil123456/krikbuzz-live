@@ -174,7 +174,7 @@ export default function App() {
       <main id="main-content" className="main-content">
         {error && (
           <div className="alert error" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <span>{error} — make sure the backend server is running on port 4000.</span>
+            <span>{error}</span>
             <button type="button" className="btn btn-sm" onClick={() => setReloadKey((k) => k + 1)}>
               Retry
             </button>
