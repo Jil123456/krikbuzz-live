@@ -1,6 +1,7 @@
 const { WebSocketServer, WebSocket } = require('ws');
 const db = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('../services/scoreboard');
+const { loadMatchSnapshotSingleFlight } = require('../services/snapshotCache');
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
@@ -89,29 +90,38 @@ function drainBuffer(ws) {
   ws._replaying = false;
 }
 
+async function loadMatchSnapshotFromDb(matchId) {
+  const matchRes = await db.query('SELECT * FROM matches WHERE id = $1', [matchId]);
+  const matchRow = matchRes.rows[0];
+  if (!matchRow) return null;
+
+  const cycleBallsRes = await db.query(
+    `SELECT * FROM balls
+     WHERE match_id = $1 AND seq > $2
+     ORDER BY seq ASC`,
+    [matchId, Number(matchRow.cycle_start_seq || 0)]
+  );
+
+  return {
+    match: formatMatch(matchRow),
+    scoreboard: computeScoreboard(cycleBallsRes.rows, matchRow),
+    recentBalls: cycleBallsRes.rows.slice(-30).map(formatBall),
+  };
+}
+
 async function sendSnapshotThenLive(ws, matchId) {
   try {
-    const matchRes = await db.query('SELECT * FROM matches WHERE id = $1', [matchId]);
+    const snapshot = await loadMatchSnapshotSingleFlight(matchId, () => loadMatchSnapshotFromDb(matchId));
     if (ws.readyState !== WebSocket.OPEN) return;
 
-    const matchRow = matchRes.rows[0];
-    if (matchRow) {
-      const cycleBallsRes = await db.query(
-        `SELECT * FROM balls
-         WHERE match_id = $1 AND seq > $2
-         ORDER BY seq ASC`,
-        [matchId, Number(matchRow.cycle_start_seq || 0)]
-      );
-      if (ws.readyState !== WebSocket.OPEN) return;
-
-      const scoreboard = computeScoreboard(cycleBallsRes.rows, matchRow);
-      ws._lastSentSeq = Math.max(ws._lastSentSeq, Number(scoreboard.lastSeq || 0));
+    if (snapshot) {
+      ws._lastSentSeq = Math.max(ws._lastSentSeq, Number(snapshot.scoreboard?.lastSeq || 0));
       safeSend(
         ws,
         JSON.stringify({
           type: 'snapshot',
-          match: formatMatch(matchRow),
-          scoreboard,
+          match: snapshot.match,
+          scoreboard: snapshot.scoreboard,
         })
       );
     }

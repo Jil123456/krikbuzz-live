@@ -5,6 +5,12 @@ const WebSocket = require('ws');
 
 const db = require('../src/db');
 const { attachWsHub, closeWsHub, broadcastBall } = require('../src/ws/hub');
+const {
+  getCachedMatchSnapshot,
+  setCachedMatchSnapshot,
+  invalidateMatchSnapshot,
+  loadMatchSnapshotSingleFlight,
+} = require('../src/services/snapshotCache');
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
 const { getCurrentParticipants } = require('../src/services/ballSimulator');
 const {
@@ -366,6 +372,7 @@ test('WebSocket skips replay when since is missing/empty and replays cleanly whe
     return { rows: [] };
   };
 
+  invalidateMatchSnapshot('demo');
   const server = http.createServer();
   attachWsHub(server);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -506,4 +513,176 @@ test('signup always creates role "fan" even when ADMIN_EMAIL matches', async () 
     if (origJwtSecret !== undefined) process.env.JWT_SECRET = origJwtSecret;
     else delete process.env.JWT_SECRET;
   }
+});
+
+test('50 simultaneous WebSocket connects share one DB load and lose no balls', async () => {
+  const origQuery = db.query;
+  const matchId = 'sf-50-test';
+  invalidateMatchSnapshot(matchId);
+
+  const matchRow = {
+    id: matchId, title: 'IND vs AUS', team_a: 'IND', team_b: 'AUS', status: 'live',
+    overs_limit: 20, current_innings: 1, batting_team: 'IND', bowling_team: 'AUS',
+    cycle_start_seq: 0, created_at: new Date(), updated_at: new Date(),
+  };
+  const ballRows = [
+    {
+      id: 1, match_id: matchId, seq: 1, innings: 1, over_num: 1, ball_in_over: 1, is_legal: true,
+      runs_off_bat: 1, extras: 0, extra_type: null, total_runs: 1, is_wicket: false,
+      wicket_type: null, dismissed_batter: null, batter: 'R. Sharma', bowler: 'M. Starc',
+      commentary: 'Single.', created_at: new Date(),
+    },
+    {
+      id: 2, match_id: matchId, seq: 2, innings: 1, over_num: 1, ball_in_over: 2, is_legal: true,
+      runs_off_bat: 4, extras: 0, extra_type: null, total_runs: 4, is_wicket: false,
+      wicket_type: null, dismissed_batter: null, batter: 'V. Kohli', bowler: 'M. Starc',
+      commentary: 'Four!', created_at: new Date(),
+    },
+  ];
+
+  let matchQueries = 0;
+  let ballQueries = 0;
+  let resolveDbLoad;
+  const dbLoadStarted = new Promise((r) => {
+    resolveDbLoad = r;
+  });
+
+  db.query = async (sql) => {
+    if (sql.includes('FROM matches')) {
+      matchQueries += 1;
+      await new Promise((r) => setTimeout(r, 80));
+      return { rows: [matchRow] };
+    }
+    if (sql.includes('FROM balls')) {
+      ballQueries += 1;
+      resolveDbLoad();
+      await new Promise((r) => setTimeout(r, 80));
+      return { rows: ballRows };
+    }
+    return { rows: [] };
+  };
+
+  const server = http.createServer();
+  attachWsHub(server);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const wsUrl = `ws://127.0.0.1:${server.address().port}/ws?matchId=${matchId}`;
+
+  const clientRecords = [];
+  const openOne = () =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const msgs = [];
+      ws.on('message', (raw) => msgs.push(JSON.parse(raw.toString())));
+      ws.once('error', reject);
+      ws.once('open', () => resolve({ ws, msgs }));
+    });
+
+  try {
+    // Open 50 WebSocket clients simultaneously against an empty cache.
+    const opened = await Promise.all(Array.from({ length: 50 }, openOne));
+    clientRecords.push(...opened);
+
+    // Wait until the single DB load is actively running, then broadcast live balls 3 & 4.
+    await dbLoadStarted;
+    broadcastBall(matchId, { type: 'ball', seq: 3, totalRuns: 2 });
+    broadcastBall(matchId, { type: 'ball', seq: 4, totalRuns: 6 });
+
+    // Wait for every client to receive its snapshot + both buffered live balls.
+    const deadline = Date.now() + 3000;
+    while (
+      Date.now() < deadline &&
+      !clientRecords.every(
+        (c) =>
+          c.msgs.some((m) => m.type === 'snapshot') &&
+          c.msgs.filter((m) => m.type === 'ball').length === 2
+      )
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(matchQueries, 1, 'expected exactly 1 matches DB query for 50 concurrent connects');
+    assert.equal(ballQueries, 1, 'expected exactly 1 balls DB query for 50 concurrent connects');
+
+    for (const [idx, c] of clientRecords.entries()) {
+      const snapshots = c.msgs.filter((m) => m.type === 'snapshot');
+      assert.equal(snapshots.length, 1, `client #${idx} should get 1 snapshot`);
+      assert.equal(snapshots[0].scoreboard.lastSeq, 2);
+      assert.deepEqual(
+        c.msgs.filter((m) => m.type === 'ball').map((m) => m.seq),
+        [3, 4],
+        `client #${idx} lost or duplicated buffered balls`
+      );
+      // Snapshot must arrive before buffered live balls.
+      const snapIdx = c.msgs.findIndex((m) => m.type === 'snapshot');
+      const firstBallIdx = c.msgs.findIndex((m) => m.type === 'ball');
+      assert.ok(snapIdx < firstBallIdx, `client #${idx} received ball before snapshot`);
+    }
+  } finally {
+    for (const c of clientRecords) c.ws.close();
+    closeWsHub();
+    server.close();
+    db.query = origQuery;
+    invalidateMatchSnapshot(matchId);
+  }
+});
+
+test('snapshotCache prevents slow loads from overwriting newer data and clears failed in-flight loads', async () => {
+  const matchId = 'sf-race-test';
+  invalidateMatchSnapshot(matchId);
+
+  // 1. Slow load completes AFTER a newer authoritative cache write -> newer data must win.
+  let finishSlow;
+  let markSlowStarted;
+  const slowStarted = new Promise((r) => { markSlowStarted = r; });
+  const slowPromise = loadMatchSnapshotSingleFlight(
+    matchId,
+    () =>
+      new Promise((resolve) => {
+        finishSlow = () => resolve({ match: { id: matchId }, scoreboard: { lastSeq: 1 }, recentBalls: [] });
+        markSlowStarted();
+      })
+  );
+  await slowStarted;
+
+  // Newer ball commits while slow load is still in flight.
+  setCachedMatchSnapshot(matchId, { match: { id: matchId }, scoreboard: { lastSeq: 5 }, recentBalls: [] });
+  finishSlow();
+  await slowPromise;
+  assert.equal(getCachedMatchSnapshot(matchId).scoreboard.lastSeq, 5);
+
+  // 2. Slow load completes AFTER invalidateMatchSnapshot -> must NOT re-populate cache.
+  invalidateMatchSnapshot(matchId);
+  let finishStale;
+  let markStaleStarted;
+  const staleStarted = new Promise((r) => { markStaleStarted = r; });
+  const stalePromise = loadMatchSnapshotSingleFlight(
+    matchId,
+    () =>
+      new Promise((resolve) => {
+        finishStale = () => resolve({ match: { id: matchId }, scoreboard: { lastSeq: 5 }, recentBalls: [] });
+        markStaleStarted();
+      })
+  );
+  await staleStarted;
+  invalidateMatchSnapshot(matchId);
+  finishStale();
+  await stalePromise;
+  assert.equal(getCachedMatchSnapshot(matchId), null);
+
+  // 3. Failure clears in-flight promise so the next caller retries fresh.
+  let attempts = 0;
+  await assert.rejects(
+    loadMatchSnapshotSingleFlight(matchId, async () => {
+      attempts += 1;
+      throw new Error('temporary db error');
+    }),
+    /temporary db error/
+  );
+  const recovered = await loadMatchSnapshotSingleFlight(matchId, async () => {
+    attempts += 1;
+    return { match: { id: matchId }, scoreboard: { lastSeq: 6 }, recentBalls: [] };
+  });
+  assert.equal(attempts, 2);
+  assert.equal(recovered.scoreboard.lastSeq, 6);
+  invalidateMatchSnapshot(matchId);
 });
