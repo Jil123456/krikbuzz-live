@@ -15,6 +15,17 @@ const RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 let lastCommentaryLlmAt = 0;
 let llmCooldownUntil = 0;
+let moderationCooldownUntil = 0;
+
+function resetLlmCooldowns() {
+  lastCommentaryLlmAt = 0;
+  llmCooldownUntil = 0;
+  moderationCooldownUntil = 0;
+}
+
+function getModerationApiKey() {
+  return (process.env.MODERATION_LLM_API_KEY || process.env.LLM_API_KEY || '').trim();
+}
 
 // Fast local abuse / slur / harassment / threat filter (runs before any LLM call).
 const ABUSE_PATTERNS = [
@@ -46,16 +57,37 @@ function detectProvider(apiKey) {
   return 'openai';
 }
 
-async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature = 0.2 } = {}) {
-  const apiKey = (process.env.LLM_API_KEY || '').trim();
+async function callLlm(
+  systemPrompt,
+  userPrompt,
+  { maxTokens = 160, temperature = 0.2, purpose = 'general' } = {}
+) {
+  const isModeration = purpose === 'moderation';
+  const apiKey = isModeration
+    ? getModerationApiKey()
+    : (process.env.LLM_API_KEY || '').trim();
   if (!apiKey) return null;
-  if (Date.now() < llmCooldownUntil) return null;
 
-  const provider = detectProvider(apiKey);
+  const cooldownUntil = isModeration ? moderationCooldownUntil : llmCooldownUntil;
+  if (Date.now() < cooldownUntil) return null;
+
+  const setCooldown = (until) => {
+    if (isModeration) {
+      moderationCooldownUntil = until;
+    } else {
+      llmCooldownUntil = until;
+    }
+  };
+
+  const provider = isModeration
+    ? (process.env.MODERATION_LLM_PROVIDER || '').trim().toLowerCase() || detectProvider(apiKey)
+    : detectProvider(apiKey);
   const signal = AbortSignal.timeout(LLM_TIMEOUT_MS);
 
   if (provider === 'gemini') {
-    const model = process.env.LLM_MODEL || 'gemini-flash-lite-latest';
+    const model = isModeration
+      ? process.env.MODERATION_LLM_MODEL || process.env.LLM_MODEL || 'gemini-flash-lite-latest'
+      : process.env.LLM_MODEL || 'gemini-flash-lite-latest';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const res = await fetch(url, {
       method: 'POST',
@@ -69,8 +101,8 @@ async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature 
     });
     if (!res.ok) {
       if (res.status === 429) {
-        llmCooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
-        console.warn(`Gemini rate limit (429): pausing LLM calls for ${RATE_LIMIT_COOLDOWN_MS / 1000}s and using grounded fallbacks.`);
+        setCooldown(Date.now() + RATE_LIMIT_COOLDOWN_MS);
+        console.warn(`Gemini ${isModeration ? 'moderation ' : ''}rate limit (429): pausing for ${RATE_LIMIT_COOLDOWN_MS / 1000}s and using grounded fallbacks.`);
       }
       throw new Error(`Gemini API HTTP ${res.status}`);
     }
@@ -78,8 +110,12 @@ async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature 
     return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
   }
 
-  let baseUrl = process.env.LLM_BASE_URL;
-  let model = process.env.LLM_MODEL;
+  let baseUrl = isModeration
+    ? process.env.MODERATION_LLM_BASE_URL || process.env.LLM_BASE_URL
+    : process.env.LLM_BASE_URL;
+  let model = isModeration
+    ? process.env.MODERATION_LLM_MODEL || process.env.LLM_MODEL
+    : process.env.LLM_MODEL;
   if (provider === 'groq') {
     baseUrl = baseUrl || 'https://api.groq.com/openai/v1';
     model = model || 'llama-3.1-8b-instant';
@@ -110,8 +146,8 @@ async function callLlm(systemPrompt, userPrompt, { maxTokens = 160, temperature 
   });
   if (!res.ok) {
     if (res.status === 429) {
-      llmCooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
-      console.warn(`${provider} rate limit (429): pausing LLM calls for ${RATE_LIMIT_COOLDOWN_MS / 1000}s and using grounded fallbacks.`);
+      setCooldown(Date.now() + RATE_LIMIT_COOLDOWN_MS);
+      console.warn(`${provider} ${isModeration ? 'moderation ' : ''}rate limit (429): pausing for ${RATE_LIMIT_COOLDOWN_MS / 1000}s and using grounded fallbacks.`);
     }
     throw new Error(`${provider} API HTTP ${res.status}`);
   }
@@ -139,13 +175,13 @@ async function moderateMessage(text) {
     }
   }
 
-  // Optional LLM pass for nuanced toxicity when LLM_API_KEY is configured.
-  if ((process.env.LLM_API_KEY || '').trim()) {
+  // Optional LLM pass for nuanced toxicity using MODERATION_LLM_API_KEY (falls back to LLM_API_KEY).
+  if (getModerationApiKey()) {
     try {
       const reply = await callLlm(
         'You are a strict cricket fan chat moderator. Return ONLY valid JSON: {"flagged": true|false, "reason": "short reason"}. Flag insults, abuse, slurs, harassment, threats, hate speech, or spam.',
         cleaned,
-        { maxTokens: 60, temperature: 0 }
+        { maxTokens: 60, temperature: 0, purpose: 'moderation' }
       );
       if (reply) {
         const jsonMatch = reply.match(/\{[\s\S]*\}/);
@@ -161,7 +197,9 @@ async function moderateMessage(text) {
         }
       }
     } catch (err) {
-      console.error('LLM moderation fallback to local result:', err.message);
+      if (!/HTTP 429/.test(err.message)) {
+        console.error('LLM moderation fallback to local result:', err.message);
+      }
     }
   }
 
@@ -899,4 +937,6 @@ module.exports = {
   askTheMatch,
   generateInningsSummary,
   broadcastInningsSummary,
+  resetLlmCooldowns,
+  getModerationApiKey,
 };

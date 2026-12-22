@@ -1,6 +1,6 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
-const { query } = require('../db');
+const db = require('../db');
 const { signToken, requireAuth } = require('../middleware/auth');
 const { createRateLimiter } = require('../services/rateLimit');
 
@@ -31,11 +31,6 @@ function normalizeEmail(email) {
   return typeof email === 'string' ? email.trim().toLowerCase() : '';
 }
 
-function resolveRole(normalizedEmail) {
-  const adminEmail = normalizeEmail(process.env.ADMIN_EMAIL);
-  return adminEmail && normalizedEmail === adminEmail ? 'admin' : 'fan';
-}
-
 // POST /api/auth/signup { email, password, name }
 router.post('/signup', async (req, res) => {
   if (!checkAuthRateLimit(signupRateLimiter, req, res, 'signup')) return;
@@ -54,11 +49,11 @@ router.post('/signup', async (req, res) => {
   }
 
   const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-  // Role is always assigned on the server; client-supplied role is ignored.
-  const role = resolveRole(email);
+  // Signup always creates role 'fan'. Only server/src/db/seedAdmin.js creates an admin.
+  const role = 'fan';
 
   try {
-    const result = await query(
+    const result = await db.query(
       `INSERT INTO users (email, password_hash, name, role)
        VALUES ($1, $2, $3, $4)
        RETURNING id, email, name, role, created_at`,
@@ -85,7 +80,7 @@ router.post('/login', async (req, res) => {
     return res.status(400).json({ error: 'Email and password are required' });
   }
 
-  const result = await query(
+  const result = await db.query(
     `SELECT id, email, name, role, password_hash, created_at
      FROM users
      WHERE lower(email) = $1`,
@@ -115,7 +110,7 @@ router.post('/login', async (req, res) => {
 
 // GET /api/auth/me (requires Bearer token)
 router.get('/me', requireAuth, async (req, res) => {
-  const result = await query(
+  const result = await db.query(
     `SELECT id, email, name, role, created_at
      FROM users
      WHERE id = $1`,

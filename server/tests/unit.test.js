@@ -16,11 +16,14 @@ const {
 const { createRateLimiter } = require('../src/services/rateLimit');
 const {
   moderateMessage,
+  generateBallCommentary,
   hasOnlyGroundedNumbers,
   preservesNamesAndNumbers,
   buildMatchFacts,
   askTheMatch,
   generateInningsSummary,
+  resetLlmCooldowns,
+  getModerationApiKey,
 } = require('../src/services/ai');
 
 test('scoreboard counts legal balls only for overs and run rate', () => {
@@ -403,5 +406,104 @@ test('WebSocket skips replay when since is missing/empty and replays cleanly whe
     closeWsHub();
     server.close();
     db.query = origQuery;
+  }
+});
+
+test('moderation has its own cooldown and MODERATION_LLM_API_KEY fallback', async () => {
+  const prevMain = process.env.LLM_API_KEY;
+  const prevMod = process.env.MODERATION_LLM_API_KEY;
+  const origFetch = global.fetch;
+
+  resetLlmCooldowns();
+  try {
+    process.env.LLM_API_KEY = 'gsk_main_key_123';
+    delete process.env.MODERATION_LLM_API_KEY;
+    assert.equal(getModerationApiKey(), 'gsk_main_key_123');
+
+    process.env.MODERATION_LLM_API_KEY = 'gsk_mod_key_456';
+    assert.equal(getModerationApiKey(), 'gsk_mod_key_456');
+
+    const authHeaders = [];
+    global.fetch = async (url, opts) => {
+      const auth = opts?.headers?.Authorization || '';
+      authHeaders.push(auth);
+      // Rate-limit ONLY the main commentary key; moderation key must keep working!
+      if (auth.includes('gsk_main_key_123')) {
+        return { ok: false, status: 429, text: async () => 'rate limited' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '{"flagged": true, "reason": "subtle harassment"}' } }],
+        }),
+      };
+    };
+
+    const comm = await generateBallCommentary({
+      over: 1, ballInOver: 1, innings: 1, batter: 'V. Kohli', bowler: 'M. Starc',
+      runsOffBat: 4, extras: 0, extraType: null, totalRuns: 4, isWicket: false, wicketType: null,
+      scoreboard: { battingTeam: 'IND', runs: 4, wickets: 0, overs: '0.1' },
+    });
+    assert.match(comm, /FOUR/);
+
+    // Moderation must NOT be blocked by commentary's 429 cooldown and must use MODERATION_LLM_API_KEY.
+    const mod = await moderateMessage('subtle harassment message here');
+    assert.equal(mod.flagged, true);
+    assert.equal(mod.source, 'llm');
+    assert.ok(authHeaders.some((h) => h.includes('gsk_mod_key_456')));
+  } finally {
+    global.fetch = origFetch;
+    resetLlmCooldowns();
+    if (prevMain !== undefined) process.env.LLM_API_KEY = prevMain;
+    else delete process.env.LLM_API_KEY;
+    if (prevMod !== undefined) process.env.MODERATION_LLM_API_KEY = prevMod;
+    else delete process.env.MODERATION_LLM_API_KEY;
+  }
+});
+
+test('signup always creates role "fan" even when ADMIN_EMAIL matches', async () => {
+  const origQuery = db.query;
+  const origAdminEmail = process.env.ADMIN_EMAIL;
+  const origJwtSecret = process.env.JWT_SECRET;
+  const authRouter = require('../src/routes/auth');
+  const express = require('express');
+  const insertedRoles = [];
+
+  process.env.ADMIN_EMAIL = 'boss@example.com';
+  process.env.JWT_SECRET = 'test-secret-for-unit-test-only';
+  authRouter.signupRateLimiter.reset();
+
+  db.query = async (sql, params) => {
+    insertedRoles.push(params[3]);
+    return {
+      rows: [{ id: 1, email: params[0], name: params[2], role: params[3], created_at: new Date() }],
+    };
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/auth', authRouter);
+  const server = http.createServer(app);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Boss', email: 'boss@example.com', password: 'Password123!', role: 'admin' }),
+    });
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    assert.equal(body.user.role, 'fan');
+    assert.deepEqual(insertedRoles, ['fan']);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    db.query = origQuery;
+    if (origAdminEmail !== undefined) process.env.ADMIN_EMAIL = origAdminEmail;
+    else delete process.env.ADMIN_EMAIL;
+    if (origJwtSecret !== undefined) process.env.JWT_SECRET = origJwtSecret;
+    else delete process.env.JWT_SECRET;
   }
 });
