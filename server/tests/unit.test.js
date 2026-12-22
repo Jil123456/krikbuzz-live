@@ -17,6 +17,7 @@ const { createRateLimiter } = require('../src/services/rateLimit');
 const {
   moderateMessage,
   hasOnlyGroundedNumbers,
+  preservesNamesAndNumbers,
   buildMatchFacts,
   askTheMatch,
   generateInningsSummary,
@@ -269,6 +270,67 @@ test('Ask the match handles "who win the match" accurately for live and complete
     const doneAns = await askTheMatch('who won the match?', doneMatch, balls);
     assert.equal(doneAns.source, 'deterministic');
     assert.match(doneAns.answer, /IND won by 2 runs/i);
+  } finally {
+    if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
+  }
+});
+
+test('Ask the match resolves aliases, checks team lineups, refuses weather, and verifies LLM rephrasing', async () => {
+  const prevKey = process.env.LLM_API_KEY;
+  delete process.env.LLM_API_KEY;
+  try {
+    const match = { id: 'demo', title: 'IND vs AUS', team_a: 'IND', team_b: 'AUS', status: 'live', overs_limit: 20, current_innings: 1, cycle_start_seq: 0 };
+    const balls = [
+      { seq: 1, match_id: 'demo', innings: 1, over_num: 1, ball_in_over: 1, is_legal: true, runs_off_bat: 6, extras: 0, extra_type: null, total_runs: 6, is_wicket: false, wicket_type: null, dismissed_batter: null, batter: 'V. Kohli', bowler: 'M. Starc' },
+    ];
+
+    // 1. "how many runs has Virat scored?" -> resolves Virat to V. Kohli
+    const virat = await askTheMatch('how many runs has Virat scored?', match, balls);
+    assert.equal(virat.source, 'deterministic');
+    assert.match(virat.answer, /V\. Kohli/);
+    assert.match(virat.answer, /6 runs/);
+
+    // 2. "is Rohit Sharma playing?" -> in IND lineup, hasn't batted/bowled yet
+    const rohit = await askTheMatch('is Rohit Sharma playing?', match, balls);
+    assert.equal(rohit.source, 'deterministic');
+    assert.match(rohit.answer, /Yes, R\. Sharma \(IND\)/);
+    assert.match(rohit.answer, /not batted or bowled yet/i);
+
+    // 3. "who is the top scorer?"
+    const top = await askTheMatch('who is the top scorer?', match, balls);
+    assert.equal(top.source, 'deterministic');
+    assert.match(top.answer, /V\. Kohli/);
+    assert.match(top.answer, /6 runs/);
+
+    // 4. "what is the weather?"
+    const weather = await askTheMatch('what is the weather?', match, balls);
+    assert.equal(weather.source, 'refusal');
+
+    // 5. Rephrasing guardrail: accepts valid rephrase, rejects changed number or name
+    assert.equal(
+      preservesNamesAndNumbers('V. Kohli has scored 6 runs off 1 ball.', 'Right now V. Kohli is on 6 runs from 1 ball.'),
+      true
+    );
+    assert.equal(
+      preservesNamesAndNumbers('V. Kohli has scored 6 runs off 1 ball.', 'V. Kohli has scored 9 runs off 1 ball.'),
+      false
+    );
+    assert.equal(
+      preservesNamesAndNumbers('V. Kohli has scored 6 runs off 1 ball.', 'R. Sharma has scored 6 runs off 1 ball.'),
+      false
+    );
+
+    const badRephrase = await askTheMatch('how many runs has Virat scored?', match, balls, {
+      llmCaller: async () => 'R. Sharma scored 99 runs off 1 ball.',
+    });
+    assert.equal(badRephrase.source, 'deterministic');
+    assert.match(badRephrase.answer, /V\. Kohli/);
+    assert.match(badRephrase.answer, /6 runs/);
+
+    const goodRephrase = await askTheMatch('how many runs has Virat scored?', match, balls, {
+      llmCaller: async () => 'Right now, V. Kohli has 6 runs from 1 ball (0 fours, 1 six, not out).',
+    });
+    assert.equal(goodRephrase.source, 'llm');
   } finally {
     if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
   }

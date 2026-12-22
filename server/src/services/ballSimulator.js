@@ -4,41 +4,7 @@ const { scoreOverPredictions, getLeaderboard } = require('./predictions');
 const { generateAndPersistCommentary, broadcastInningsSummary } = require('./ai');
 const { broadcastBall, broadcastEvent } = require('../ws/hub');
 const { setCachedMatchSnapshot } = require('./snapshotCache');
-
-const TEAM_LINEUPS = {
-  IND: {
-    batters: [
-      'R. Sharma',
-      'Y. Jaiswal',
-      'V. Kohli',
-      'S. Yadav',
-      'H. Pandya',
-      'R. Pant',
-      'R. Jadeja',
-      'A. Patel',
-      'J. Bumrah',
-      'A. Singh',
-      'M. Siraj',
-    ],
-    bowlers: ['J. Bumrah', 'A. Singh', 'M. Siraj', 'H. Pandya', 'R. Jadeja', 'A. Patel'],
-  },
-  AUS: {
-    batters: [
-      'T. Head',
-      'D. Warner',
-      'M. Marsh',
-      'G. Maxwell',
-      'M. Stoinis',
-      'T. David',
-      'M. Wade',
-      'P. Cummins',
-      'M. Starc',
-      'A. Zampa',
-      'J. Hazlewood',
-    ],
-    bowlers: ['M. Starc', 'J. Hazlewood', 'P. Cummins', 'A. Zampa', 'M. Stoinis', 'G. Maxwell'],
-  },
-};
+const { getLineup } = require('./lineups');
 
 const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'caught', 'run out', 'stumped'];
 
@@ -57,33 +23,6 @@ function withMatchLock(matchId, fn) {
     next.catch(() => {})
   );
   return next;
-}
-
-function getLineup(teamName) {
-  return (
-    TEAM_LINEUPS[teamName] || {
-      batters: [
-        `${teamName} Batter 1`,
-        `${teamName} Batter 2`,
-        `${teamName} Batter 3`,
-        `${teamName} Batter 4`,
-        `${teamName} Batter 5`,
-        `${teamName} Batter 6`,
-        `${teamName} Batter 7`,
-        `${teamName} Batter 8`,
-        `${teamName} Batter 9`,
-        `${teamName} Batter 10`,
-        `${teamName} Batter 11`,
-      ],
-      bowlers: [
-        `${teamName} Bowler 1`,
-        `${teamName} Bowler 2`,
-        `${teamName} Bowler 3`,
-        `${teamName} Bowler 4`,
-        `${teamName} Bowler 5`,
-      ],
-    }
-  );
 }
 
 function pickRandomOutcome() {

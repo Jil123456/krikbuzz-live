@@ -2,6 +2,12 @@ const { query } = require('../db');
 const { broadcastEvent } = require('../ws/hub');
 const { computeScoreboard } = require('./scoreboard');
 const { invalidateMatchSnapshot } = require('./snapshotCache');
+const {
+  getAllPlayersForMatch,
+  resolvePlayerFromQuestion,
+  getAllKnownShortNames,
+  FULL_NAME_MAP,
+} = require('./lineups');
 
 const LLM_TIMEOUT_MS = 8000;
 const COMMENTARY_MIN_INTERVAL_MS = Number(process.env.COMMENTARY_MIN_INTERVAL_MS) || 10_000;
@@ -334,9 +340,51 @@ function buildMatchFacts(match, rawBalls) {
     }
   }
 
+  const teamA = match.team_a ?? match.teamA ?? 'IND';
+  const teamB = match.team_b ?? match.teamB ?? 'AUS';
+  const roster = getAllPlayersForMatch(teamA, teamB);
+
+  // Aggregate per-player batting & bowling across the entire current match cycle
+  // (so "how many runs has Virat scored?" works even after innings 1 finishes!).
+  const allBattersMap = new Map();
+  const allBowlersMap = new Map();
+  for (const b of cycleBalls) {
+    if (!allBattersMap.has(b.batter)) {
+      allBattersMap.set(b.batter, { name: b.batter, runs: 0, balls: 0, fours: 0, sixes: 0, out: false });
+    }
+    const bat = allBattersMap.get(b.batter);
+    bat.runs += Number(b.runs_off_bat || 0);
+    if (b.extra_type !== 'wide') bat.balls += 1;
+    if (Number(b.runs_off_bat) === 4) bat.fours += 1;
+    if (Number(b.runs_off_bat) === 6) bat.sixes += 1;
+    if (b.is_wicket && b.dismissed_batter) {
+      if (!allBattersMap.has(b.dismissed_batter)) {
+        allBattersMap.set(b.dismissed_batter, {
+          name: b.dismissed_batter, runs: 0, balls: 0, fours: 0, sixes: 0, out: false,
+        });
+      }
+      allBattersMap.get(b.dismissed_batter).out = true;
+    }
+
+    if (!allBowlersMap.has(b.bowler)) {
+      allBowlersMap.set(b.bowler, { name: b.bowler, legalBalls: 0, overs: '0.0', runs: 0, wickets: 0 });
+    }
+    const bowl = allBowlersMap.get(b.bowler);
+    if (b.is_legal) bowl.legalBalls += 1;
+    const charged = b.extra_type === 'wide' || b.extra_type === 'noball' ? Number(b.extras || 0) : 0;
+    bowl.runs += Number(b.runs_off_bat || 0) + charged;
+    if (b.is_wicket && b.wicket_type !== 'run out') bowl.wickets += 1;
+  }
+  for (const bowl of allBowlersMap.values()) {
+    bowl.overs = `${Math.floor(bowl.legalBalls / 6)}.${bowl.legalBalls % 6}`;
+  }
+
   return {
     matchId: match.id,
     title: match.title,
+    teamA,
+    teamB,
+    roster,
     status: match.status,
     matchResult,
     totalBallsRecorded: cycleBalls.length,
@@ -362,6 +410,8 @@ function buildMatchFacts(match, rawBalls) {
     mostFours: mostFours && mostFours.fours > 0 ? mostFours : null,
     batters: battersSorted,
     bowlers: bowlersSorted,
+    allBatters: Array.from(allBattersMap.values()),
+    allBowlers: Array.from(allBowlersMap.values()),
     oversSummary: Array.from(overTotals.values()),
     innings1: scoreboard.innings1,
     innings2: scoreboard.innings2,
@@ -426,6 +476,53 @@ function hasOnlyGroundedNumbers(answerText, facts) {
   return true;
 }
 
+/**
+ * Ensures an LLM rephrasing keeps every number and known player/team name
+ * identical to the computed code answer. Rejects any changed, dropped, or added name/number.
+ */
+function preservesNamesAndNumbers(codeAnswer, candidate) {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+
+  // 1. Exact multiset match on all numeric tokens
+  const origNums = (codeAnswer.match(/\d+(?:\.\d+)?/g) || []).sort();
+  const candNums = (trimmed.match(/\d+(?:\.\d+)?/g) || []).sort();
+  if (origNums.length !== candNums.length) return false;
+  for (let i = 0; i < origNums.length; i++) {
+    if (origNums[i] !== candNums[i]) return false;
+  }
+
+  // 2. Every known player name mentioned in codeAnswer must remain in candidate,
+  //    and no new player name from the lineups may be introduced.
+  const knownNames = getAllKnownShortNames();
+  const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const shortName of knownNames) {
+    const fullName = FULL_NAME_MAP[shortName] || shortName;
+    const surname = fullName.split(/\s+/).slice(-1)[0];
+    const inOrig = new RegExp(`(?<![a-z])${escape(shortName)}(?![a-z])`, 'i').test(codeAnswer);
+    const inCandShort = new RegExp(`(?<![a-z])${escape(shortName)}(?![a-z])`, 'i').test(trimmed);
+    const inCandFull = new RegExp(`(?<![a-z])${escape(fullName)}(?![a-z])`, 'i').test(trimmed);
+    const inCandSurname = new RegExp(`(?<![a-z])${escape(surname)}(?![a-z])`, 'i').test(trimmed);
+    const inOrigAny =
+      inOrig ||
+      new RegExp(`(?<![a-z])${escape(fullName)}(?![a-z])`, 'i').test(codeAnswer) ||
+      new RegExp(`(?<![a-z])${escape(surname)}(?![a-z])`, 'i').test(codeAnswer);
+
+    if (inOrig && !inCandShort && !inCandFull && !inCandSurname) return false;
+    if (!inOrigAny && (inCandShort || inCandFull || inCandSurname)) return false;
+  }
+
+  // 3. Preserve team codes mentioned in codeAnswer (IND / AUS)
+  for (const code of ['IND', 'AUS']) {
+    const re = new RegExp(`\\b${code}\\b`);
+    if (re.test(codeAnswer) && !re.test(trimmed)) return false;
+    if (!re.test(codeAnswer) && re.test(trimmed)) return false;
+  }
+
+  return true;
+}
+
 function answerDeterministically(question, facts) {
   const q = question.trim().toLowerCase();
 
@@ -436,6 +533,33 @@ function answerDeterministically(question, facts) {
         source: 'refusal',
       };
     }
+  }
+
+  // "Is X playing?" — answered directly from team lineups even before X bats or bowls.
+  const isPlayingMatch = q.match(/\bis\s+([a-z.\s]{2,40}?)\s+playing\b/i);
+  if (isPlayingMatch) {
+    const resolved = resolvePlayerFromQuestion(isPlayingMatch[1], facts.teamA, facts.teamB);
+    if (!resolved) {
+      return {
+        answer: `No, "${isPlayingMatch[1].trim()}" is not in the stored playing lineups for ${facts.teamA} or ${facts.teamB}.`,
+        source: 'deterministic',
+      };
+    }
+    const batStat = facts.allBatters.find((b) => b.name === resolved.name);
+    const bowlStat = facts.allBowlers.find((w) => w.name === resolved.name);
+    if (batStat || bowlStat) {
+      const parts = [];
+      if (batStat) parts.push(`${batStat.runs} run${batStat.runs === 1 ? '' : 's'} off ${batStat.balls} ball${batStat.balls === 1 ? '' : 's'}`);
+      if (bowlStat) parts.push(`${bowlStat.wickets} wicket${bowlStat.wickets === 1 ? '' : 's'} for ${bowlStat.runs} in ${bowlStat.overs} overs`);
+      return {
+        answer: `Yes, ${resolved.name} (${resolved.team}) is playing — so far: ${parts.join(', ')}.`,
+        source: 'deterministic',
+      };
+    }
+    return {
+      answer: `Yes, ${resolved.name} (${resolved.team}) is in the playing lineup, and has not batted or bowled yet.`,
+      source: 'deterministic',
+    };
   }
 
   if (facts.totalBallsRecorded === 0) {
@@ -479,27 +603,36 @@ function answerDeterministically(question, facts) {
     };
   }
 
-  // Specific player lookup (surname or full name)
-  for (const b of facts.batters) {
-    const full = b.name.toLowerCase();
-    const parts = full.split(/\s+/).filter((p) => p.length > 2);
-    if (q.includes(full) || parts.some((p) => new RegExp(`\\b${p}\\b`).test(q))) {
-      const status = b.out ? 'out' : 'not out';
+  // Specific player lookup using full-name / first-name / surname alias resolution for both teams
+  const matchedPlayer = resolvePlayerFromQuestion(q, facts.teamA, facts.teamB);
+  if (matchedPlayer) {
+    const wantsBowling = /\b(wicket|wickets|bowl|bowled|bowling|overs?|conced|economy)\b/.test(q);
+    const batStat = facts.allBatters.find((b) => b.name === matchedPlayer.name);
+    const bowlStat = facts.allBowlers.find((w) => w.name === matchedPlayer.name);
+
+    if (wantsBowling && bowlStat) {
       return {
-        answer: `${b.name} has scored ${b.runs} run${b.runs === 1 ? '' : 's'} off ${b.balls} ball${b.balls === 1 ? '' : 's'} (${b.fours} four${b.fours === 1 ? '' : 's'}, ${b.sixes} six${b.sixes === 1 ? '' : 'es'}, ${status}) in innings ${facts.currentInnings}.`,
+        answer: `${matchedPlayer.name} has bowled ${bowlStat.overs} overs, conceding ${bowlStat.runs} run${bowlStat.runs === 1 ? '' : 's'} and taking ${bowlStat.wickets} wicket${bowlStat.wickets === 1 ? '' : 's'}.`,
         source: 'deterministic',
       };
     }
-  }
-  for (const w of facts.bowlers) {
-    const full = w.name.toLowerCase();
-    const parts = full.split(/\s+/).filter((p) => p.length > 2);
-    if (q.includes(full) || parts.some((p) => new RegExp(`\\b${p}\\b`).test(q))) {
+    if (batStat) {
+      const status = batStat.out ? 'out' : 'not out';
       return {
-        answer: `${w.name} has bowled ${w.overs} overs, conceding ${w.runs} run${w.runs === 1 ? '' : 's'} and taking ${w.wickets} wicket${w.wickets === 1 ? '' : 's'} in innings ${facts.currentInnings}.`,
+        answer: `${matchedPlayer.name} has scored ${batStat.runs} run${batStat.runs === 1 ? '' : 's'} off ${batStat.balls} ball${batStat.balls === 1 ? '' : 's'} (${batStat.fours} four${batStat.fours === 1 ? '' : 's'}, ${batStat.sixes} six${batStat.sixes === 1 ? '' : 'es'}, ${status}).`,
         source: 'deterministic',
       };
     }
+    if (bowlStat) {
+      return {
+        answer: `${matchedPlayer.name} has bowled ${bowlStat.overs} overs, conceding ${bowlStat.runs} run${bowlStat.runs === 1 ? '' : 's'} and taking ${bowlStat.wickets} wicket${bowlStat.wickets === 1 ? '' : 's'}.`,
+        source: 'deterministic',
+      };
+    }
+    return {
+      answer: `${matchedPlayer.name} (${matchedPlayer.team}) is in the playing lineup, and has not batted or bowled yet.`,
+      source: 'deterministic',
+    };
   }
 
   // Top scorer / highest run getter
@@ -600,45 +733,40 @@ function answerDeterministically(question, facts) {
   };
 }
 
-async function askTheMatch(question, match, rawBalls) {
+async function askTheMatch(question, match, rawBalls, { llmCaller = callLlm } = {}) {
   const facts = buildMatchFacts(match, rawBalls);
   const q = question.trim();
 
-  // Always refuse obviously out-of-scope questions before calling any LLM.
-  for (const re of UNANSWERABLE_PATTERNS) {
-    if (re.test(q)) {
-      return {
-        answer: "I can't answer that because the stored match data doesn't include that information.",
-        source: 'refusal',
-      };
-    }
+  // Compute the verified factual answer in code first.
+  const computed = answerDeterministically(q, facts);
+
+  // Never send refusals or empty-data notices to the LLM.
+  if (computed.source === 'refusal' || facts.totalBallsRecorded === 0) {
+    return computed;
   }
 
-  // Handle winner/result questions directly so live matches never get ambiguous answers
-  // or pretend to predict a winner.
-  if (WINNER_QUESTION_RE.test(q)) {
-    return answerDeterministically(q, facts);
-  }
-
-  if ((process.env.LLM_API_KEY || '').trim() && facts.totalBallsRecorded > 0) {
+  // LLM may ONLY rephrase the code-computed answer. Reject if any name or number changes.
+  if ((process.env.LLM_API_KEY || '').trim() || llmCaller !== callLlm) {
     try {
-      const llmAnswer = await callLlm(
-        'You are Krikbuzz Live match assistant. Directly answer the user\'s exact question first in 1-2 sentences using ONLY the MATCH_DATA JSON provided. Every number you write MUST appear in MATCH_DATA. Never invent, guess, or predict stats or match winners. If MATCH_DATA cannot answer the question, state clearly that the stored match data does not contain that information.',
-        `MATCH_DATA:\n${JSON.stringify(facts)}\n\nQUESTION: ${q}`,
-        { maxTokens: 120, temperature: 0 }
+      const rephrased = await llmCaller(
+        'Rephrase the FACT sentence naturally in one short sentence. You MUST keep every number, team code, and player name verbatim. Do NOT add any new facts, stats, names, or numbers.',
+        `QUESTION: ${q}\nFACT: ${computed.answer}`,
+        { maxTokens: 100, temperature: 0 }
       );
-      if (llmAnswer && hasOnlyGroundedNumbers(llmAnswer, facts)) {
-        return { answer: llmAnswer, source: 'llm' };
+      if (rephrased && preservesNamesAndNumbers(computed.answer, rephrased)) {
+        return { answer: rephrased.replace(/\s+/g, ' ').trim(), source: 'llm' };
       }
-      if (llmAnswer) {
-        console.warn('Ask-the-match guardrail rejected ungrounded LLM numbers; falling back to deterministic answer.');
+      if (rephrased) {
+        console.warn('Ask-the-match guardrail rejected rephrasing that altered names or numbers.');
       }
     } catch (err) {
-      console.error('LLM ask fallback:', err.message);
+      if (!/HTTP 429/.test(err.message)) {
+        console.error('LLM ask fallback:', err.message);
+      }
     }
   }
 
-  return answerDeterministically(q, facts);
+  return computed;
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +895,7 @@ module.exports = {
   generateAndPersistCommentary,
   buildMatchFacts,
   hasOnlyGroundedNumbers,
+  preservesNamesAndNumbers,
   askTheMatch,
   generateInningsSummary,
   broadcastInningsSummary,
