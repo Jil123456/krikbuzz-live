@@ -12,7 +12,7 @@ const {
   loadMatchSnapshotSingleFlight,
 } = require('../src/services/snapshotCache');
 const { computeScoreboard, formatOvers, calcRunRate } = require('../src/services/scoreboard');
-const { getCurrentParticipants } = require('../src/services/ballSimulator');
+const { getCurrentParticipants, pruneOldBalls } = require('../src/services/ballSimulator');
 const {
   runsToBucket,
   scorePrediction,
@@ -984,5 +984,35 @@ test('instant template commentary builds from ball data and handles slow/failing
     resetLlmCooldowns();
     if (prevKey !== undefined) process.env.LLM_API_KEY = prevKey;
     else delete process.env.LLM_API_KEY;
+  }
+});
+
+test('pruneOldBalls deletes only archived balls beyond retention window', async () => {
+  const origQuery = db.query;
+  const calls = [];
+  db.query = async (sql, params) => {
+    calls.push({ sql, params });
+    return { rowCount: 250 };
+  };
+
+  try {
+    // Below retention window -> no DELETE executed
+    const skip1 = await pruneOldBalls('demo', 4000, 5000);
+    assert.deepEqual(skip1, { deleted: 0, cutoffSeq: 0 });
+    assert.equal(calls.length, 0);
+
+    // Retention disabled (0) -> no DELETE executed
+    const skip2 = await pruneOldBalls('demo', 20000, 0);
+    assert.deepEqual(skip2, { deleted: 0, cutoffSeq: 0 });
+    assert.equal(calls.length, 0);
+
+    // Above retention window -> deletes strictly seq <= cycleStartSeq - maxRetained
+    const pruned = await pruneOldBalls('demo', 12000, 5000);
+    assert.deepEqual(pruned, { deleted: 250, cutoffSeq: 7000 });
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].sql, /DELETE FROM balls WHERE match_id = \$1 AND seq <= \$2/);
+    assert.deepEqual(calls[0].params, ['demo', 7000]);
+  } finally {
+    db.query = origQuery;
   }
 });

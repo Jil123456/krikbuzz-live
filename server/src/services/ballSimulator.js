@@ -1,4 +1,4 @@
-const { pool } = require('../db');
+const db = require('../db');
 const { formatBall, formatMatch, computeScoreboard } = require('./scoreboard');
 const { scoreOverPredictions, getLeaderboard } = require('./predictions');
 const {
@@ -15,7 +15,37 @@ const { getLineup } = require('./lineups');
 const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'caught', 'run out', 'stumped'];
 
 const DEFAULT_SIM_INTERVAL_MS = 1500;
+const DEFAULT_MAX_BALLS_RETAINED = 5000;
 const MAX_WICKETS = 10;
+
+function getMaxBallsRetained() {
+  const raw = process.env.MAX_BALLS_RETAINED;
+  if (raw === undefined || raw === '') return DEFAULT_MAX_BALLS_RETAINED;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) ? parsed : DEFAULT_MAX_BALLS_RETAINED;
+}
+
+/**
+ * Deletes old archived balls beyond the retention window while preserving:
+ * - The entire current match cycle (seq > cycleStartSeq)
+ * - At least `maxRetained` preceding deliveries for reconnect replay
+ * - Ever-increasing `seq` (MAX(seq) is never reset)
+ * - All rows in `predictions` and `chat_messages`
+ */
+async function pruneOldBalls(matchId, cycleStartSeq, maxRetained = getMaxBallsRetained()) {
+  if (!Number.isInteger(maxRetained) || maxRetained <= 0) {
+    return { deleted: 0, cutoffSeq: 0 };
+  }
+  const cutoffSeq = Number(cycleStartSeq || 0) - maxRetained;
+  if (cutoffSeq <= 0) {
+    return { deleted: 0, cutoffSeq: 0 };
+  }
+  const res = await db.query(
+    'DELETE FROM balls WHERE match_id = $1 AND seq <= $2',
+    [matchId, cutoffSeq]
+  );
+  return { deleted: res.rowCount || 0, cutoffSeq };
+}
 
 // In-process per-match mutex so concurrent simulator ticks & admin calls never race on seq.
 const matchLocks = new Map();
@@ -123,7 +153,7 @@ function getCurrentParticipants(battingTeam, bowlingTeam, currentInningsBalls) {
  */
 async function recordNextBall(matchId, { loop = false } = {}) {
   return withMatchLock(matchId, async () => {
-    const client = await pool.connect();
+    const client = await db.pool.connect();
     try {
       await client.query('BEGIN');
 
@@ -335,6 +365,20 @@ async function recordNextBall(matchId, { loop = false } = {}) {
           match: formattedMatch,
           scoreboard,
         });
+
+        // Keep free-tier Postgres small through long uptimes without blocking live fan-out
+        // or deleting predictions/chat or resetting seq.
+        if (loop) {
+          pruneOldBalls(matchId, cycleStartSeq)
+            .then(({ deleted, cutoffSeq }) => {
+              if (deleted > 0) {
+                console.log(`Pruned ${deleted} archived balls (seq <= ${cutoffSeq}) for match "${matchId}".`);
+              }
+            })
+            .catch((err) => {
+              console.error('Ball pruning error:', err.message);
+            });
+        }
       }
 
       broadcastBall(matchId, ballMessage);
@@ -421,6 +465,7 @@ function stopDemoSimulator() {
 module.exports = {
   getCurrentParticipants,
   recordNextBall,
+  pruneOldBalls,
   startDemoSimulator,
   stopDemoSimulator,
 };
