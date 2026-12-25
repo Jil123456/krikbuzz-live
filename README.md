@@ -5,6 +5,8 @@ A real-time cricket match centre with a live scoreboard, ball-by-ball feed with 
 - **Live App (Frontend):** [https://krikbuzz-live-one.vercel.app/](https://krikbuzz-live-one.vercel.app/)
 - **Live API (Backend):** [https://krikbuzz-live-2tr7.onrender.com](https://krikbuzz-live-2tr7.onrender.com) (`GET /api/health`)
 - **Demo admin login:** *(set `ADMIN_EMAIL` / `ADMIN_PASSWORD` in your host env and run `npm run seed:admin`; never commit real passwords here)*
+- **Test fan login:** Public signup is open at `/signup` — create any fan account in seconds to explore the dashboard, predictions, chat, and Ask AI.
+- **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [AI_USAGE.md](AI_USAGE.md) · [server/.env.example](server/.env.example)
 
 ## Stack
 - **Backend (`server/`):** Node.js, Express 5, `helmet`, `ws` (native WebSockets), PostgreSQL (`pg` Pool with `max: 10`), `bcrypt`, `jsonwebtoken`
